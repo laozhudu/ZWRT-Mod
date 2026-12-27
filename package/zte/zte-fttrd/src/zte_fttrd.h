@@ -45,8 +45,8 @@
 #define FTTR_QWIN_CYCLES	4U	/* quiet windows played per discovery, 250 us each */
 /* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging.
  * Stock worktype-0 GPON uses 0x77 (119 B) preranged and 0x11 (17 B) ranged.
- * The 1.244G native receiver has the same with its stock setup and
- * FTTR_T3_NATIVE for both with the older one; only there uci t3_preranged /
+ * The 1.244G native receiver has the same with the stock setup and that of
+ * the G7615V2, and FTTR_T3_NATIVE for both with the older one; only there uci t3_preranged /
  * t3_ranged replace them.
  * Before ranging a burst answers a grant at 14201 in a quiet window, so any
  * length fits. After ranging the preamble sits in the FTTR_BURST_GAP between
@@ -347,6 +347,7 @@ enum fttr_lease_state {
 #define ZX201_REG_UPPPFDT5		0x03022bU /* GPON GURX PLOAMu info2: [4:0]=ind */
 #define ZX201_REG_UPPPFDTS		0x03022cU /* GPON GURX PLOAMu FIFO status/ack: BIT0=updts */
 #define ZX201_REG_RSSI_TRIG		0x03022dU /* pon_power (mod=5 raw=0x108b4) */
+#define ZX201_RSSI_TRIG_G7615V2(id)	(0xc000112bU | (uint32_t)(id) << 16) /* as tested there */
 #define ZX201_REG_URX_PLM_CRC_FIL_EN	0x03022fU /* plm_crc_fil_en: BIT0 drops CRC-error PLOAMu from FIFO */
 #define ZX201_REG_PLOAMU_ERR		0x030233U /* plm_crc_err_cnt */
 #define ZX201_REG_PLOAMU_OK		0x030234U /* plm_crc_ok_cnt */
@@ -890,6 +891,13 @@ enum fttr_urx_profile {
 	FTTR_URX_STOCK,
 };
 
+/* Register set of a native 1.244G receiver; all but legacy run as FTTR_URX_STOCK */
+enum fttr_native_set {
+	FTTR_NATIVE_LEGACY = 0,
+	FTTR_NATIVE_STOCK,	/* tested on the G7615AV5 */
+	FTTR_NATIVE_G7615V2,	/* tested on the G7615V2 */
+};
+
 /* zte_fttr.global.drift_control */
 enum fttr_drift_mode {
 	FTTR_DRIFT_OFF = 0,
@@ -984,7 +992,8 @@ struct fttr_ctx {
 	uint8_t dba_fail_streak;	/* static DBA: consecutive BWmap commit failures */
 	int64_t dba_recover_mono;	/* static DBA: last DBA-only recovery attempt */
 	bool urx_2x;		/* 1.244G upstream received with 2x oversampling */
-	bool native_stock;	/* board whose native receiver was tested with the stock setup */
+	uint8_t native_auto;	/* enum fttr_native_set, what urx_profile 'auto' is on this board */
+	uint8_t native_set;	/* enum fttr_native_set, in effect */
 	bool sym;		/* 2.488G slaves accepted: gpon_sym on a urx_2x board */
 	uint8_t qwin_rate;	/* rate of the quiet window played last */
 	uint32_t sym_windows;	/* 2.488G discovery windows played */
