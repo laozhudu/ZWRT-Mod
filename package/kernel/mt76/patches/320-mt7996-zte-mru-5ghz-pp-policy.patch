@@ -55,14 +55,6 @@ Based on Heroicus/ZWRT-G100S-17N3 7d2563045506f0851b83f32b4b66e8f8816d5a48
  	for (i = 0; i < 10; i++) {
  		if (!mt7996_mac_restart(dev))
  			break;
-@@ -2641,6 +2643,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
- 	struct ieee80211_hw *hw;
- 	struct mt7996_dev *dev;
- 	struct mt7996_phy *phy;
-+	bool recovered = false;
- 	int i;
- 
- 	dev = container_of(work, struct mt7996_dev, reset_work);
 @@ -2699,6 +2702,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	}
  
@@ -71,29 +63,12 @@ Based on Heroicus/ZWRT-G100S-17N3 7d2563045506f0851b83f32b4b66e8f8816d5a48
  
  	mt76_worker_disable(&dev->mt76.tx_worker);
  	mt76_for_each_q_rx(&dev->mt76, i) {
-@@ -2729,13 +2733,13 @@ void mt7996_mac_reset_work(struct work_struct *work)
- 		idr_init(&dev->mt76.token);
- 
- 		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
--		mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
-+		recovered = mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
- 	} else {
- 		mt7996_zte_woe_ser_abort(dev);
- 	}
- 
- 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
--	mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
-+	recovered &= mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
- 
- 	/* enable DMA Rx/Tx and interrupt */
- 	mt7996_dma_start(dev, false, false);
-@@ -2796,6 +2800,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2796,6 +2800,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  
  	ieee80211_wake_queues(hw);
  	mt7996_update_beacons(dev);
 +	/* L1 retains link indices and does not emit BEACON_ENABLED. */
-+	if (recovered)
-+		mt7996_zte_mru_replay(dev);
++	mt7996_zte_mru_replay(dev);
  	mt7996_zte_woe_auto_ba(dev);
  
  	mutex_unlock(&dev->mt76.mutex);
