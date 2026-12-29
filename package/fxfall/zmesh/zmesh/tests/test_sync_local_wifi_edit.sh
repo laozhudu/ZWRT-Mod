@@ -332,6 +332,21 @@ sync
 wifi default_radio0 "2G as controller" Own psk2 ownkey-12
 profile Own psk2 ownkey-12 Own-5 psk2 ownkey-12
 
+name=off-agent; fresh
+ap default_radio0 Own psk2 ownkey-12
+ap default_radio1 Own-5 psk2 ownkey-12
+sync
+put "$Z" global enabled 0
+sync
+put "$Z" global enabled 1; put "$Z" global role agent
+ap default_radio0 Theirs psk2 theirkey-1
+ap default_radio1 Theirs-5 psk2 theirkey-1
+sync
+put "$Z" global role controller
+sync --force
+wifi default_radio0 "2G as controller" Own psk2 ownkey-12
+profile Own psk2 ownkey-12 Own-5 psk2 ownkey-12
+
 # --- 12. Second SSID of the user and switched-off APs stay out of it
 name=extra; fresh
 cat >> "$W" <<-'EOF'
@@ -347,6 +362,23 @@ sync
 wifi wifinet2 "second SSID" Second psk2 second-key
 check extra "not marked" "$(opt "$W" wifinet2 zmesh_set_ssid)" "<unset>"
 check extra "profile" "$(opt "$Z" global ssid)" "ZWRT-2G"
+
+# --- 13. This node's own name set and taken away again: the profile keeps its names
+name=override; fresh
+ap default_radio0 Home psk2 homekey-1
+ap default_radio1 Home-5 psk2 homekey-5
+sync
+printf "\nconfig node 'n1'\n\toption node_id '02:00:00:00:00:01'\n\toption ssid_override 'Attic'\n" >> "$Z"
+sync --force
+wifi default_radio0 "2G with an own name" Attic psk2 homekey-1
+profile Home psk2 homekey-1 Home-5 psk2 homekey-5
+stable
+put "$Z" n1 ssid_override
+sync --force
+wifi default_radio0 2G Home psk2 homekey-1
+wifi default_radio1 5G Home-5 psk2 homekey-5
+profile Home psk2 homekey-1 Home-5 psk2 homekey-5
+stable
 
 if [ "$fails" -ne 0 ]; then
 	echo "$fails failure(s)"

@@ -672,9 +672,11 @@ restore_local_wifi_if_disabled() {
 
 # An agent or FTTR slave gets its Wi-Fi from the controller: guest, IoT and
 # additional APs from its time as a controller go away, zmesh-agent would run
-# them as its own; so do the marks of what the controller wrote to the APs
+# them as its own; so do the marks of what the controller wrote to the APs and
+# the note that the Mesh profile follows them (zmesh.global.local_wifi)
 drop_controller_aps() {
-	grep -qE 'zmesh_((guest|iot|bss|sched|ac|vlan)_|set_ssid)' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
+	grep -qE 'zmesh_((guest|iot|bss|sched|ac|vlan)_|set_ssid)' /etc/config/wireless /etc/config/network 2>/dev/null || \
+		[ "$(uci -q get zmesh.global.local_wifi || echo 0)" != 0 ] || return 0
 	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
 		[ "$(uci -q get zmesh.global.role)" = agent ] || return 0
 	[ ! -x /usr/libexec/zmesh/sync-local-wifi ] || \

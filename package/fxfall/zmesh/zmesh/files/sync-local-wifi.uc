@@ -686,14 +686,16 @@ if (agent_owned) {
 	/* Name and key come from the controller now, they are no change by the user */
 	const marks = [];
 	uci.foreach('wireless', 'wifi-iface', (s) => {
-		for (let o in WIFI_OPTS)
+		for (let o in [ ...WIFI_OPTS, 'override' ])
 			if (s[`zmesh_set_${o}`] != null)
 				push(marks, [ s['.name'], `zmesh_set_${o}` ]);
 	});
 	for (let m in marks)
 		uci.delete('wireless', m[0], m[1]);
-	if (length(marks)) {
+	if (length(marks))
 		uci.commit('wireless');
+	/* Also without marks: Mesh was off before this unit became an agent */
+	if (g.local_wifi != '0') {
 		uci.set('zmesh', 'global', 'local_wifi', '0');
 		uci.commit('zmesh');
 	}
@@ -1650,6 +1652,10 @@ function adopt_local_wifi() {
 			}
 		}
 
+		/* The node's own name was taken away again: not a name the user gave this AP */
+		if (own && !want.ov && s.zmesh_set_override == '1' && have.ssid == s.zmesh_set_ssid)
+			have.ssid = want.ssid;
+
 		let mine = false;
 		if (wifi_same(have, target)) {
 			/* nothing to decide */
@@ -1752,8 +1758,16 @@ if (!ac_profiles)
 	adopt_local_wifi();
 
 /* Profile values and roaming options onto the user's AP @psec */
-function take_over(psec, t_ssid, sec_cfg) {
+function take_over(psec, want) {
+	const t_ssid = want.ssid, sec_cfg = want.sec;
 	set_ap(psec, 'ssid', t_ssid);
+	if (want.ov != (uci.get('wireless', psec, 'zmesh_set_override') == '1')) {
+		if (want.ov)
+			uci.set('wireless', psec, 'zmesh_set_override', '1');
+		else
+			uci.delete('wireless', psec, 'zmesh_set_override');
+		marked = true;
+	}
 	set_ap(psec, 'encryption', sec_cfg.enc);
 	set_ap(psec, 'key', (sec_cfg.enc == 'none') ? null : sec_cfg.key);
 	if (!leave_hidden)
@@ -1848,7 +1862,7 @@ for (let r in radios) {
 		if (!want.sec)
 			warn(`sync-local-wifi: ${band} profile security '${bands[band_slot(band)].enc}' or its key cannot be applied as asked; '${psec}' left as it is\n`);
 		else if (!leave_ap[psec])
-			take_over(psec, want.ssid, want.sec);
+			take_over(psec, want);
 	}
 
 	if (guest_en && (band == '2g' || band == '5g'))
