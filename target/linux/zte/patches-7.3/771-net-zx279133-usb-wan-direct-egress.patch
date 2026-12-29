@@ -164,15 +164,37 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			dev_put(ndev);
 --- a/drivers/net/ethernet/zte/zx279133-qos.c
 +++ b/drivers/net/ethernet/zte/zx279133-qos.c
-@@ -1739,7 +1739,7 @@ int zx279133_qos_sample_telemetry(struct zx279133_eth *eth,
- 		if (eth->has_pon_port && pon)
- 			ul_bytes += zx279133_qos_dev_tx_bytes(pon);
+@@ -1705,7 +1705,7 @@ int zx279133_qos_sample_telemetry(struct
+ 	bool hw_ready, sample_red, red_aborted = false;
+ 	unsigned long wan_ports;
+ 	struct net_device *usb;
+-	bool pon_ul = false, usb_active, usb_wan, usb_dl_only;
++	bool pon_ul = false, usb_active, usb_wan, usb_dl_only, usb_direct;
+ 	u32 sources = 0;
+ 	u8 wan_slots = 0, shaped = 0, active = 0, shared = 0;
+ 	u8 pon_mode, wan_ssch_mask, lan_ssch_mask;
+@@ -1822,6 +1822,9 @@ int zx279133_qos_sample_telemetry(struct
+ 	usb_dl_only = usb_active && (active & BIT(0)) && !shaped;
+ 	if (usb_dl_only)
+ 		active &= ~BIT(0);
++	/* Direct egress has no SMAC0 slot: only the device counter is there. */
++	usb_direct = usb && !usb_wan && !shaped &&
++		     READ_ONCE(eth->usb.direct_active);
+ 	shaped = shaped ?: wan_slots;
+ 	wan_ssch_mask = active & shaped;
+ 	pon_ul = pon_ul && (shaped & BIT(ZX279133_QOS_PORT_PON));
+@@ -1842,6 +1845,11 @@ int zx279133_qos_sample_telemetry(struct
+ 			sources |= BIT(ZTE_NPU_QOS_TELEM_DL_SHIFT + source);
+ 		}
  	}
--	if (READ_ONCE(eth->usb.smac0_active)) {
-+	if (zx279133_usb_hw_active(eth)) {
- 		struct net_device *usb_dev;
++	if (usb_direct) {
++		ul_bytes += zx279133_qos_dev_tx_bytes(usb);
++		sources |= BIT(ZTE_NPU_QOS_TELEM_UL_SHIFT + 7U) |
++			   (u32)eth->usb.bind_seq << ZTE_NPU_QOS_TELEM_USB_SEQ_SHIFT;
++	}
+ 	rcu_read_unlock();
+ 	sample_ns = ktime_get_ns();
  
- 		rcu_read_lock();
 --- a/drivers/net/ethernet/zte/zx279133-usb.c
 +++ b/drivers/net/ethernet/zte/zx279133-usb.c
 @@ -31,6 +31,93 @@
