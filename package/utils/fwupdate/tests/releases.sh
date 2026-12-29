@@ -138,6 +138,12 @@ running r100+7-abcdef0123 "$(t '2026-02-01')"
 expect "current r100+7-abcdef0123 $S-r100+7-abcdef0123.bin"
 running r100+8-aaaaaaaaaa "$(t '2025-02-01')"
 expect "newer r100+7-abcdef0123 $S-r100+7-abcdef0123.bin"
+R=zwrt-zte-zx279133-zte_g7615av5
+echo "[$(rel v1.4.0 false 2026-01-02T00:00:00Z $R-lite-r100+9-abcdef0123.bin $R-r100+9-abcdef0123.bin)]" > "$T/data/other.json"
+device zte,g7615av5 'ZTE ZXHN G7615AV5' full; config repo someone/other
+expect "available r100+9-abcdef0123 $R-r100+9-abcdef0123.bin"
+device zte,g7615av5 'ZTE ZXHN G7615AV5' lite
+expect "available r100+9-abcdef0123 $R-lite-r100+9-abcdef0123.bin"
 
 [ $fail = 0 ] && echo 'PASS firmware releases'
 exit $fail

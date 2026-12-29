@@ -31,11 +31,10 @@ define Build/Compile
 endef
 
 define Package/fwupdate/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config
 	$(INSTALL_BIN) ./files/fwupdate.uc $(1)/usr/sbin/fwupdate
 	$(INSTALL_BIN) ./files/fwupdate.init $(1)/etc/init.d/fwupdate
 	$(INSTALL_CONF) ./files/fwupdate.config $(1)/etc/config/fwupdate
-	$(INSTALL_BIN) ./files/fwupdate.defaults $(1)/etc/uci-defaults/60-fwupdate
 endef
 
 $(eval $(call BuildPackage,fwupdate))

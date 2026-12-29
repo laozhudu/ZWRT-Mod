@@ -199,7 +199,7 @@ function image_fits(name, dev) {
 	if (!model_matches(name, dev.keys, dev.source != 'manual'))
 		return false;
 
-	let ed = match(normalize_model(name), /_(full|lite)_squashfs_sysupgrade(_|$)/)?.[1];
+	let ed = match(normalize_model(name), /_(full|lite)_(squashfs|sysupgrade|r[0-9]+)(_|$)/)?.[1];
 
 	// Other repositories may have no editions, or use the word for a model
 	if (name_revision(name))
