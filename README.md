@@ -205,7 +205,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 另有 F7005MV3 接运营商华为 XG-PON OLT。
 
-当前版本 `v2026.12.28-ae92444587` 只抽查了改动过的部分，结果见[更新日志](changelog/v2026.12.28-ae92444587.md)。下面是 `v2026.12.23-facb2be91b` 的完整结果。
+当前版本 `v2026.12.29-2d7fe85ee1` 只抽查了改动过的部分，结果见[更新日志](changelog/v2026.12.29-2d7fe85ee1.md)。下面是 `v2026.12.23-facb2be91b` 的完整结果。
 
 ### `v2026.12.23-facb2be91b` 的实测结果
 
