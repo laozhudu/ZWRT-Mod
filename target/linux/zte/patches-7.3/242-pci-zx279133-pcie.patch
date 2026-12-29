@@ -41,7 +41,7 @@ chip that comes up badly at power-on. Nothing is switched without a write.
  # pci_root.c driver but don't support standard ECAM config access.
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1887 @@
+@@ -0,0 +1,1901 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -1552,9 +1552,9 @@ chip that comes up badly at power-on. Nothing is switched without a write.
 +	struct zx279133_pcie *ports[4];
 +	struct pci_dev *rp[4] = {};
 +	struct zx279133_pcie *iter;
-+	unsigned int cnt = 0, i;
++	unsigned int cnt = 0, i, n;
 +	int ret = 0, err;
-+	bool up;
++	bool missing;
 +	u32 val;
 +
 +	guard(mutex)(&zx279133_wifi_mutex);
@@ -1599,12 +1599,6 @@ chip that comes up badly at power-on. Nothing is switched without a write.
 +	}
 +	msleep(100);
 +
-+	for (i = 0; i < cnt; i++)
-+		if (read_poll_timeout(zx279133_pcie_link_up, up, !up, 10000,
-+				      500000, false, &ports[i]->pci))
-+			dev_warn(ports[i]->pci.dev,
-+				 "link stays up while the Wi-Fi chip is in reset\n");
-+
 +	gpiod_set_value_cansleep(pcie->wifi_reset, 0);
 +	msleep(100);
 +
@@ -1612,6 +1606,7 @@ chip that comes up badly at power-on. Nothing is switched without a write.
 +	for (i = 0; i < cnt; i++) {
 +		struct dw_pcie *pci = &ports[i]->pci;
 +
++		/* With LTSSM off the status bits can keep the last link state */
 +		if (zx279133_pcie_link_up(pci)) {
 +			val = readl(ports[i]->csr_base + ZX_PCIE_CSR_APP_CTRL);
 +			writel(val | ZX_PCIE_CSR_LTSSM_EN,
@@ -1631,23 +1626,42 @@ chip that comes up badly at power-on. Nothing is switched without a write.
 +		if (err)
 +			ret = err;
 +		pci_restore_state(rp[i]);
-+		pm_runtime_put(&rp[i]->dev);
 +	}
 +
 +	dev_info(pcie->pci.dev, "Wi-Fi chip %s: %d\n",
 +		 supplies ? "supplies cycled" : "reset", ret);
 +
++	pci_unlock_rescan_remove();
++
++	/* After a reset one function can take longer to answer than the other */
++	for (n = 0; !ret && n < 30; n++) {
++		missing = false;
++		for (i = 0; i < cnt; i++) {
++			zx279133_pcie_rescan_one_port(ports[i], true);
++			pci_lock_rescan_remove();
++			missing |= list_empty(&rp[i]->subordinate->devices);
++			pci_unlock_rescan_remove();
++		}
++		if (!missing)
++			break;
++		msleep(100);
++	}
++	if (!ret && n == 30)
++		ret = -ENODEV;
++
++	for (i = 0; i < cnt; i++) {
++		pm_runtime_put(&rp[i]->dev);
++		pci_dev_put(rp[i]);
++	}
++
++	return ret;
++
 +out_unlock:
 +	pci_unlock_rescan_remove();
 +	for (i = 0; i < cnt; i++)
 +		pci_dev_put(rp[i]);
-+	if (ret)
-+		return ret;
 +
-+	for (i = 0; i < cnt; i++)
-+		zx279133_pcie_rescan_one_port(ports[i], true);
-+
-+	return 0;
++	return ret;
 +}
 +
 +/* 1: pulse the reset line, 2: switch the supplies off and on as well */
