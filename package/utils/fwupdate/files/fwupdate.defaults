@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Settings kept from older firmware name the default repository of that time,
+# which has no images of ours. Forget it once; any other choice stays.
+
+[ -n "$(uci -q get fwupdate.main)" ] || exit 0
+[ -z "$(uci -q get fwupdate.main.config_version)" ] || exit 0
+
+[ "$(uci -q get fwupdate.main.repo)" != 'cnjn/immortalwrt' ] || uci -q delete fwupdate.main.repo
+uci -q set fwupdate.main.config_version='2'
+uci -q commit fwupdate
+exit 0

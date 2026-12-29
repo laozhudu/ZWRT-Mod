@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fwupdate
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -17,8 +17,9 @@ endef
 
 define Package/fwupdate/description
   Checks the GitHub releases of the firmware once a day and installs a newer
-  image with sysupgrade. Images are matched to this device's model and
-  recognised by the revision at the end of their name, for example
+  image with sysupgrade. Images are matched to this device's model and edition.
+  Their version is the date and commit in the release tag, or the revision at
+  the end of their name, for example
   zwrt-zte-zx279133-skyworth_sk-d840n-r38035-d301503f3e.bin.
 endef
 
@@ -30,10 +31,11 @@ define Build/Compile
 endef
 
 define Package/fwupdate/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/fwupdate.uc $(1)/usr/sbin/fwupdate
 	$(INSTALL_BIN) ./files/fwupdate.init $(1)/etc/init.d/fwupdate
 	$(INSTALL_CONF) ./files/fwupdate.config $(1)/etc/config/fwupdate
+	$(INSTALL_BIN) ./files/fwupdate.defaults $(1)/etc/uci-defaults/60-fwupdate
 endef
 
 $(eval $(call BuildPackage,fwupdate))
