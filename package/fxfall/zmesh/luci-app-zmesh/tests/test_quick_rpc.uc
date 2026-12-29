@@ -114,7 +114,7 @@ writefile(D + '/nodes', sprintf('%J', { jsonrpc: '2.0', result: { nodes: [
 	bnode(X, 'easymesh', false), bnode(S, 'tplink_tpds', false) ] } }));
 save('allow', C);
 check(save('deny', C), [ acl_req('block', C) ], 'whitelist to blacklist: TP-Link told');
-/* zmeshd takes the list of an ac_guard section, once there are AC networks, before the one in global */
+/* zmeshd takes the list of an ac_guard section, which the upgrade makes, before the one in global */
 conf("config ac_guard 'security'\n\toption acl_mode 'deny'\n\tlist acl_macs '" + X + "'\n");
 const guard = () => { const u = cursor(D + '/etc', D + '/save'); return [ u.get('zmesh', 'security', 'acl_mode'), u.get('zmesh', 'security', 'acl_macs') ]; };
 m.client_action.call({ args: { payload: { mac: C, action: 'ban' } } });

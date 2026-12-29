@@ -242,6 +242,8 @@ zmesh_err_t zmesh_1905_build_autocfg_renew(uint8_t *buf, size_t cap, size_t *out
 					   uint8_t band);
 zmesh_err_t zmesh_1905_build_client_steer(uint8_t *buf, size_t cap, size_t *out_len,
 					  uint16_t mid, const struct zmesh_roam_req_ir *req);
+zmesh_err_t zmesh_1905_build_topo_notification(uint8_t *buf, size_t cap, size_t *out_len,
+					       uint16_t mid, const uint8_t al_mac[6]);
 /*
  * Client Association Control Request (0x8016, TLV 0x9D): @n clients out of the
  * AP @bssid for @valid_s seconds, or back in. The stock ZTE agent takes no more
@@ -251,8 +253,6 @@ zmesh_err_t zmesh_1905_build_client_steer(uint8_t *buf, size_t cap, size_t *out_
 zmesh_err_t zmesh_1905_build_assoc_ctrl(uint8_t *buf, size_t cap, size_t *out_len,
 					uint16_t mid, const uint8_t bssid[6], bool block,
 					uint16_t valid_s, const uint8_t (*macs)[6], uint8_t n);
-zmesh_err_t zmesh_1905_build_topo_notification(uint8_t *buf, size_t cap, size_t *out_len,
-					       uint16_t mid, const uint8_t al_mac[6]);
 zmesh_err_t zmesh_1905_build_topo_notif_assoc(uint8_t *buf, size_t cap, size_t *out_len,
 					      uint16_t mid, const uint8_t al_mac[6],
 					      const uint8_t sta_mac[6],

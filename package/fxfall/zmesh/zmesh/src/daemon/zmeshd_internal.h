@@ -375,6 +375,7 @@ struct zmeshd_state {
 #define ZMESHD_FUNC __attribute__((visibility("hidden")))
 #define age_nodes zmeshd_priv_age_nodes
 #define band_name zmeshd_priv_band_name
+#define block_tick zmeshd_priv_block_tick
 #define broadcast_autocfg_renew zmeshd_priv_broadcast_autocfg_renew
 #define bssid_channel zmeshd_priv_bssid_channel
 #define build_host_api zmeshd_priv_build_host_api
@@ -411,17 +412,16 @@ struct zmeshd_state {
 #define json_get_str zmeshd_priv_json_get_str
 #define load_json_config zmeshd_priv_load_json_config
 #define mark_node_unbound zmeshd_priv_mark_node_unbound
+#define node_block_by_1905 zmeshd_priv_node_block_by_1905
+#define node_block_client zmeshd_priv_node_block_client
+#define node_blocks_clients zmeshd_priv_node_blocks_clients
 #define node_has_11r zmeshd_priv_node_has_11r
 #define node_has_verified_radio_bssids zmeshd_priv_node_has_verified_radio_bssids
 #define node_is_wsc_agent zmeshd_priv_node_is_wsc_agent
 #define node_is_zte_oem zmeshd_priv_node_is_zte_oem
 #define node_matches_radio_bssid zmeshd_priv_node_matches_radio_bssid
 #define node_needs_admit zmeshd_priv_node_needs_admit
-#define node_blocks_clients zmeshd_priv_node_blocks_clients
-#define node_block_by_1905 zmeshd_priv_node_block_by_1905
-#define node_block_client zmeshd_priv_node_block_client
 #define node_admit zmeshd_priv_node_admit
-#define block_tick zmeshd_priv_block_tick
 #define split_band_resolve zmeshd_priv_split_band_resolve
 #define band_cred_ssid zmeshd_priv_band_cred_ssid
 #define node_may_get_profile zmeshd_priv_node_may_get_profile
@@ -512,13 +512,13 @@ ZMESHD_FUNC bool json_get_int(const char *json, const char *key, int *out);
 ZMESHD_FUNC bool json_get_str(const char *json, const char *key, char *out, size_t out_sz);
 ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path);
 ZMESHD_FUNC void mark_node_unbound(struct zmeshd_state *st, const uint8_t al_mac[6]);
+ZMESHD_FUNC bool node_blocks_clients(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC bool node_has_11r(const struct zmeshd_state *st, const struct zmesh_node_ir *nd);
 ZMESHD_FUNC bool node_has_verified_radio_bssids(const struct zmesh_node_ir *nd);
 ZMESHD_FUNC bool node_is_zte_oem(const struct zmesh_node_ir *nd);
 ZMESHD_FUNC bool node_matches_radio_bssid(const struct zmesh_node_ir *nd,
 				     const uint8_t bssid[6]);
 ZMESHD_FUNC bool node_needs_admit(struct zmeshd_state *st, const struct zmesh_node_ir *nd);
-ZMESHD_FUNC bool node_blocks_clients(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC bool node_block_by_1905(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC const char *node_block_client(struct zmeshd_state *st, size_t idx, const char *req,
 				     bool block, bool *queued);

@@ -15,7 +15,7 @@ const env = {
 	form: { JSONMap: function() {
 		return { section: () => ({ option: () => ({ value() {} }) }), render: () => Promise.resolve('') };
 	} },
-	uci: {}, request: {}, dom: {}, poll: {}, fs: {}, document: {}, window: {}
+	uci: {}, request: {}, dom: {}, poll: {}, fs: {}, floorplan: {}, document: {}, window: {}
 };
 const src = fs.readFileSync(path.join(__dirname, '..', 'htdocs/luci-static/resources/zmesh/api.js'), 'utf8');
 const api = new Function(...Object.keys(env), src)(...Object.values(env));
