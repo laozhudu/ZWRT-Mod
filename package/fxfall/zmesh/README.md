@@ -199,6 +199,14 @@ LuCI 在「网络 → Mesh 组网 → 原厂从光猫」（编入了 RoomPON 并
   - 本机射频的 11k/FT 照常维护。
   - 要配置子节点请用 `controller`。
 - 由 `91-zmesh-edition`（full）或 `90-zmesh-migrate` 经 uci 开启、仍是默认配置（SSID `ZMesh`、无密码）的控制器带 `import_local_wifi=1`，首次启动会把用户现有 AP 的 SSID/密码导入配置，开启 Mesh 不改 SSID。包默认配置不导入，zmesh-agent 照常自动入网。
+- 接管以后，“网络 → 无线”和 Mesh 的“无线与组网”两边都能改主 Wi-Fi 的名称、加密、密码和隐藏，后改的一边算数：
+  - 在“网络 → 无线”改了被接管的 AP，保存后 zmeshd 重载，`sync-local-wifi` 把新值写进 Mesh 配置并下发给子节点，不再改回旧值。写到 AP 上的值记在 `zmesh_set_<opt>`，AP 的当前值和它不同就是用户改过。
+  - 在“无线与组网”改了并保存，Mesh 配置覆盖本机 AP；原来的值存为 `zmesh_orig_<opt>`，关闭 Mesh 时还原。
+  - `zmesh.global.local_wifi` 记录来源：一段签名 = 配置取自本机 AP（还没在 Mesh 页改过，本机 AP 始终优先）；`0` = 在 Mesh 页设置过。
+  - 旧版本留下的状态：配置还是首次启动导入的默认值（默认名称、无密码）、用户的值已被挪进 `zmesh_orig_*` 时，升级后第一次启动会放回 AP 并导入配置。
+  - 除了在 Mesh 页亲自保存，开放的 Mesh 配置不会覆盖带密码的 AP：该 AP 原样保留并记日志。
+  - 改成配置带不了的方式（OWE、企业级、`sae+ccmp` 等）的 AP 原样保留，不下发；只隐藏了一个频段时各 AP 的隐藏设置原样保留。
+  - 设了本机节点名称覆盖（`ssid_override`）时，名称仍以它为准。
 - 接管和导入都不降低安全性、不动 Wi-Fi 7 MLO、不动关掉的 Wi-Fi：
   - 只接管开着的射频上开着的用户 LAN AP（单射频）；射频或 AP 关掉的（纯有线使用）原样不动。MLO AP 从不改写。
   - 导入要么全部原样导入，要么不导入：每个要接管的射频的 SSID、加密方式、密码都必须能被 Mesh 配置原样带给子节点（open、`psk2`/`psk2+<cipher>`、`psk-mixed`、`sae`、`sae-mixed`；`sae+ccmp`、`psk3` 这类会被 zmeshd 当成混合模式发给子节点的不算），隐藏设置各频段一致；OWE、企业级（`wpa2`/`wpa3`…）、`sae-ext` 等不能原样携带的，整台不导入，本机 Wi-Fi 不动。某射频只有 MLO AP 时从 MLO AP 导入。
