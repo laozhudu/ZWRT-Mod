@@ -653,12 +653,6 @@ seed_enroll_file() {
 	rm -f "${tmp}.in"
 }
 
-# Networks set up in the AC page (wlan_profile sections): zmeshd puts them on
-# this unit's radios (apply-local-ac), sync-local-wifi stays out
-has_ac_wlan_profiles() {
-	uci -q show zmesh 2>/dev/null | grep -q '=wlan_profile$'
-}
-
 # Mesh switched off: give the local Wi-Fi back once. sync-local-wifi --restore
 # removes all its marks (zmesh_orig_*, zmesh_sched_off, the guest, IoT and
 # additional sections, what the old zte-meshd left), and without them there is
@@ -706,7 +700,7 @@ start_service() {
 	# profile again afterwards
 	if [ "$role" != "agent" ]; then
 		check_wifi_keys || { start_keys_refused; return 1; }
-		if ! has_ac_wlan_profiles && [ -x "$SYNC_WIFI" ]; then
+		if [ -x "$SYNC_WIFI" ]; then
 			"$SYNC_WIFI" >/dev/null 2>&1 || true
 			config_load zmesh
 			check_wifi_keys || { start_keys_refused; return 1; }
@@ -806,7 +800,7 @@ reload_service() {
 		return 0
 	fi
 	if [ -S "$SOCK_PATH" ] && procd_running zmeshd && [ -f "$CLI_SIG" ]; then
-		if [ "$mode" = full ] && [ "$role" != "agent" ] && ! has_ac_wlan_profiles &&
+		if [ "$mode" = full ] && [ "$role" != "agent" ] &&
 		   [ -x "$SYNC_WIFI" ]; then
 			"$SYNC_WIFI" >/dev/null 2>&1 || true
 			config_load zmesh

@@ -1157,7 +1157,7 @@ static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
 					   size_t *reply_len)
 {
 	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
-	static struct zmesh_intent_ir intent;
+	static struct zmesh_intent_ir intent;	/* too large for the stack */
 	struct zmesh_radio_cfg_set rcfg;
 	struct zmesh_cmdu_writer w;
 	struct zmesh_ext_2pc_msg ack;
@@ -1167,8 +1167,10 @@ static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
 	char log_buf[96];
 	zmesh_err_t arc;
 
-	if (zmesh_ext_parse_intent(p_int, int_len, &intent) != ZMESH_OK)
+	if (zmesh_ext_parse_intent(p_int, int_len, &intent) != ZMESH_OK) {
+		zmesh_wipe_secret(&intent, sizeof(intent));
 		return ZMESH_ERR_PARSE;
+	}
 
 	p_ft = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, &ft_len);
 	if (p_ft && zmesh_ext_parse_ft_config(p_ft, ft_len, &ftc) == ZMESH_OK) {
@@ -1221,6 +1223,7 @@ static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
 		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
 			ag->tx_frames++;
 	}
+	zmesh_wipe_secret(&intent, sizeof(intent));
 	return ZMESH_OK;
 }
 

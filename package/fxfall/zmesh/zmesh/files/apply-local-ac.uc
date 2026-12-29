@@ -494,7 +494,9 @@ for (let r in (wifi_off ? [] : radios)) {
 	let band_idx = (r.bbit === 8) ? 2 : ((r.bbit === 2 || r.bbit === 4) ? 1 : 0);
 	if (bands_off & (1 << band_idx))
 		ctx.set('wireless', r.name, 'disabled', '1');
-	if (beacon_int >= 50 && beacon_int <= 1000)
+	/* zmesh_set_: a value of this unit's own, set by sync-local-wifi */
+	if (beacon_int >= 50 && beacon_int <= 1000 &&
+	    ctx.get('wireless', r.name, 'zmesh_set_beacon_int') == null)
 		ctx.set('wireless', r.name, 'beacon_int', `${beacon_int}`);
 }
 
@@ -509,7 +511,9 @@ ctx.foreach('wireless', 'wifi-iface', function(s) {
 		push(stale_vaps, sname);
 		return;
 	}
-	if (s.mode === 'ap' && s.device && !primary_ap_by_dev[s.device] &&
+	/* Same choice as sync-local-wifi, or its AP would stay beside ours */
+	if (s.mode === 'ap' && s.device &&
+	    (!primary_ap_by_dev[s.device] || sname === `default_${s.device}`) &&
 	    (!s.network || s.network === 'lan')) {
 		primary_ap_by_dev[s.device] = sname;
 	}
@@ -587,11 +591,13 @@ for (let r in (wifi_off ? [] : radios)) {
 		if ((bm & r.bbit) || (r.bbit === 4 && (bm & 2)))
 			push(r_vaps, { idx: vi, vap: vaps[vi] });
 	}
-	for (let k = 0; k < length(r_vaps); k++) {
-		let entry = r_vaps[k];
+	let primary = primary_ap_by_dev[r.name];
+	for (let entry in r_vaps) {
 		let sec_name;
-		if (k === 0 && int(entry.vap.vlan_id || 0) === 0 && primary_ap_by_dev[r.name]) {
-			sec_name = primary_ap_by_dev[r.name];
+		/* The first LAN network takes the user's AP, also behind a VLAN one */
+		if (primary && int(entry.vap.vlan_id || 0) === 0) {
+			sec_name = primary;
+			primary = null;
 		} else {
 			let clean_dev = replace(r.name, /[^A-Za-z0-9_]/g, '_');
 			sec_name = `zmesh_ac_${entry.idx}_${clean_dev}`;
