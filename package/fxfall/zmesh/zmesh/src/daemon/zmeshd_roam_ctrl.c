@@ -200,12 +200,28 @@ static void note_assoc_ms(struct zmesh_remote_sta *slot, const struct zmesh_clie
 	}
 }
 
-ZMESH_NOINLINE
-ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
-			       const struct zmesh_client_ir *cli)
+/* A guest or IoT AP is not a radio's main BSSID. Match both the node's
+ * operational BSS list and an existing association for display only. */
+static bool matches_extra_bss(const struct zmesh_node_ext *x, const struct zmesh_remote_sta *slot,
+			      const uint8_t bssid[6])
 {
-	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	uint8_t i;
+
+	if (!slot || !(slot->source_mask & ZMESH_CLI_SRC_1905_ASSOC) ||
+	    !zmesh_is_verified_unicast_bssid(bssid) || memcmp(slot->info.bssid, bssid, 6U) != 0)
+		return false;
+	for (i = 0U; i < x->bss_cnt && i < ZMESH_NODE_BSS; ++i)
+		if (memcmp(x->bss[i], bssid, 6U) == 0)
+			return true;
+	return false;
+}
+
+ZMESH_NOINLINE
+ZMESHD_FUNC void zmeshd_report_client(struct zmeshd_state *st, const uint8_t node_al[6],
+				 const struct zmesh_client_ir *cli, uint8_t metric_caps)
+{
 	struct zmesh_client_ir clean_cli;
+	const uint8_t *reported_bssid;
 	int idx;
 	size_t k;
 	uint8_t c, cnt;
@@ -225,6 +241,7 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 	if (idx < 0)
 		return;
 
+	reported_bssid = cli->bssid;
 	clean_cli = *cli;
 	cli = &clean_cli;
 	now_ms = zmesh_mono_ms();
@@ -336,6 +353,10 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 		}
 	}
 
+	if (metric_caps && (is_wired || (zmesh_mac_is_zero(cli->bssid) &&
+	    !matches_extra_bss(&st->node_ext[idx], slot, reported_bssid))))
+		metric_caps = 0U;
+
 	if (slot) {
 		struct zmesh_client_ir *dst = &slot->info;
 		struct zmesh_sta_track_entry *tr =
@@ -360,8 +381,14 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 			memcpy(old_bss_local, dst->bssid, 6U);
 
 		slot->last_seen_ms = now_ms;
-		if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U)
+		if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U) {
 			slot->metrics_ms = now_ms;
+			slot->metric_caps = metric_caps;
+		} else if (is_wired ||
+			   (!zmesh_mac_is_zero(cli->bssid) && memcmp(dst->bssid, cli->bssid, 6U) != 0) ||
+			   (cli->band[0] && dst->band[0] && strcmp(dst->band, cli->band) != 0)) {
+			slot->metric_caps = 0U;
+		}
 		slot->source_mask |= cli->source_bit;
 		dst->source_bit |= cli->source_bit;
 
@@ -467,8 +494,10 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 		copy_field(slot->info.ip, sizeof(slot->info.ip), prev_ip);
 	slot->last_seen_ms = now_ms;
 	slot->signal_ms = now_ms;
-	if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U)
+	if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U) {
 		slot->metrics_ms = now_ms;
+		slot->metric_caps = metric_caps;
+	}
 	slot->source_mask = cli->source_bit;
 	note_assoc_ms(slot, cli, now_ms);
 	(void)zmeshd_roam_observe_sta(&st->roam, node_al,
@@ -481,6 +510,12 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 		handle_logical_sta_roam(st, cli->mac, prev_owner_al, prev_bssid,
 					node_al, slot->info.bssid, now_ms);
 	}
+}
+
+ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
+			       const struct zmesh_client_ir *cli)
+{
+	zmeshd_report_client(host_ctx, node_al, cli, 0U);
 }
 
 /*
@@ -520,6 +555,7 @@ static void host_update_client(void *host_ctx, const uint8_t node_al[6],
 		/* On another radio of the node now: signal and rates start again */
 		if ((!zmesh_mac_is_zero(upd.bssid) && memcmp(dst->bssid, upd.bssid, 6U) != 0) ||
 		    (upd.band[0] && dst->band[0] && strcmp(dst->band, upd.band) != 0)) {
+			st->node_clients[idx][c].metric_caps = 0U;
 			dst->signal_dbm = 0;
 			dst->tx_mbps = 0U;
 			dst->rx_mbps = 0U;
@@ -607,6 +643,15 @@ ZMESHD_FUNC uint16_t host_next_mid(void *host_ctx)
 	return st->mid_seq;
 }
 
+/* The module ABI takes opaque pointers. Keep the daemon callback typed. */
+static void host_report_wids(void *ctx, const uint8_t node_al[6], const void *report)
+{
+	struct zmeshd_state *st = ctx;
+
+	if (st && st->on_wids_report_fn)
+		st->on_wids_report_fn(st, node_al, report);
+}
+
 ZMESHD_FUNC void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *host)
 {
 	uint64_t now_ms = zmesh_mono_ms();
@@ -643,7 +688,7 @@ ZMESHD_FUNC void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_a
 	host->get_node_cred = host_get_node_cred;
 	host->is_node_unbound = host_is_node_unbound;
 	if (st->on_wids_report_fn)
-		host->report_wids = (void (*)(void *, const uint8_t *, const void *))st->on_wids_report_fn;
+		host->report_wids = host_report_wids;
 
 	(void)snprintf(host->bridge_if, sizeof(host->bridge_if), "%.31s", st->bridge);
 	host->is_agent_role = (st->role == ZMESH_ROLE_AGENT);
@@ -655,6 +700,10 @@ ZMESHD_FUNC void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_a
 	(void)snprintf(host->passphrase_5gh, sizeof(host->passphrase_5gh), "%s", st->intent.passphrase_5gh);
 	host->akm_mask_5gh = st->intent.akm_mask_5gh;
 	fronthaul_rebuild(st);
+	/*
+	 * role=auto is no controller here either: see broadcast_autocfg_renew.
+	 * TP-Link TPDS and the ZTE ACD answers stay off on such a unit.
+	 */
 	host->is_controller = (st->role == ZMESH_ROLE_CONTROLLER);
 	/* No table, no ACD answers: with zte_acd off the queries are ignored */
 	host->fronthaul = st->fh_cfg.zte_acd ? &st->fh : NULL;
@@ -923,14 +972,63 @@ ZMESHD_FUNC uint32_t nr_crc32_step(uint32_t crc, const void *data, size_t len)
 	return crc;
 }
 
+/*
+ * SSID the radios of one band (ZMESH_RF_*) run under the intent, by the
+ * rule of zmesh_intent_for_band: 5G its own or the 2.4G one, 6G its own,
+ * else the 5G one.
+ */
+ZMESHD_FUNC const char *band_cred_ssid(const struct zmesh_intent_ir *in, uint8_t bit)
+{
+	const char *s = in->ssid;
+
+	if (bit == ZMESH_RF_6G && zmesh_intent_band_cred(in, ZMESH_RF_6G, &s, NULL, NULL))
+		return s;
+	if (bit == ZMESH_RF_5G || bit == ZMESH_RF_6G)
+		(void)zmesh_intent_band_cred(in, ZMESH_RF_5G, &s, NULL, NULL);
+	return s;
+}
+
+/*
+ * SSID a radio runs when it did not report one. nd is the remote node that
+ * owns the radio, NULL for this unit's own radios.
+ */
 ZMESHD_FUNC const char *effective_radio_ssid(const struct zmeshd_state *st,
+					const struct zmesh_node_ir *nd,
 					const struct zmesh_radio_ir *r)
 {
+	uint8_t bit;
+	int idx;
+
 	if (r->ssid[0])
 		return r->ssid;
 	if (st->roam_cfg.smart_connect && st->intent.ssid[0])
 		return st->intent.ssid;
-	return "";
+	if (r->band == 0U || zmesh_intent_band_mask(&st->intent) == 0U)
+		return st->intent.ssid;
+	/*
+	 * Dual-band unification off and the high bands have their own SSID.
+	 * This unit runs it; a remote node runs what its last WSC M2 gave
+	 * that band: its own values (per-band agents, one-band M1 senders
+	 * such as stock ZTE slaves), the 2.4G ones (older agents: one TLV for
+	 * all radios) or, on 6G, the 5G ones. A node never configured over
+	 * WSC by this unit (other protocols, or a ZMESH_NO_WSC agent that
+	 * only gets INTENT_DELTA, which does not say whether it took the
+	 * per-band part) is unknown: kept out of 11k/roam candidates.
+	 */
+	bit = (r->band == 2U) ? ZMESH_RF_6G : ZMESH_RF_5G;
+	if (nd) {
+		idx = find_node_idx(st, nd->al_mac);
+		if (idx < 0)
+			return "";
+		if ((st->node_wsc_rf[idx] & bit) != 0U)
+			return band_cred_ssid(&st->intent, bit);
+		if ((st->node_wsc_rf[idx] & WSC_RF_BASE(bit)) != 0U)
+			return st->intent.ssid;
+		if (bit == ZMESH_RF_6G && (st->node_wsc_rf[idx] & WSC_6G_GOT_5G) != 0U)
+			return band_cred_ssid(&st->intent, ZMESH_RF_5G);
+		return "";
+	}
+	return band_cred_ssid(&st->intent, bit);
 }
 
 /*
@@ -969,6 +1067,7 @@ static bool nr_cand_already_listed(const struct zmesh_nr_entry_ir *list,
 }
 
 static void nr_try_append_radio(const struct zmeshd_state *st,
+				const struct zmesh_node_ir *nd,
 				const struct zmesh_radio_ir *r,
 				bool node_has_11r,
 				const uint8_t *exclude_bssid,
@@ -988,7 +1087,7 @@ static void nr_try_append_radio(const struct zmeshd_state *st,
 		return;
 	if (exclude_bssid && memcmp(r->bssid, exclude_bssid, 6U) == 0)
 		return;
-	cssid = effective_radio_ssid(st, r);
+	cssid = effective_radio_ssid(st, nd, r);
 	if (!cssid[0])
 		return;
 	if (require_ssid && strcmp(cssid, require_ssid) != 0)
@@ -1044,7 +1143,7 @@ static size_t zmeshd_synthesize_nr_for_radio(const struct zmeshd_state *st,
 	for (pass = 0U; pass < 2U; ++pass) {
 		uint8_t want_high = (pass == 0U) ? 1U : 0U;
 		for (r = 0U; r < ZMESHD_LOCAL_MAX_VAPS; ++r) {
-			nr_try_append_radio(st, &st->local_hapd.radios[r], true,
+			nr_try_append_radio(st, NULL, &st->local_hapd.radios[r], true,
 					    self_bssid, self_ssid, want_high,
 					    out, max_out, &cnt);
 		}
@@ -1055,7 +1154,7 @@ static size_t zmeshd_synthesize_nr_for_radio(const struct zmeshd_state *st,
 				continue;
 			nd_11r = node_has_11r(st, nd);
 			for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
-				nr_try_append_radio(st, &nd->radios[r], nd_11r,
+				nr_try_append_radio(st, nd, &nd->radios[r], nd_11r,
 						    self_bssid, self_ssid, want_high,
 						    out, max_out, &cnt);
 			}
@@ -1088,11 +1187,11 @@ static size_t zmeshd_synthesize_nr_for_node(const struct zmeshd_state *st,
 		uint8_t nslots = target_nd->radio_count ? target_nd->radio_count : 1U;
 		for (tr = 0U; tr < nslots && tr < ZMESH_MAX_RADIOS; ++tr) {
 			const char *req_ssid = (tr < target_nd->radio_count) ?
-				effective_radio_ssid(st, &target_nd->radios[tr]) : st->intent.ssid;
+				effective_radio_ssid(st, target_nd, &target_nd->radios[tr]) : st->intent.ssid;
 			if (!req_ssid[0])
 				continue;
 			for (r = 0U; r < ZMESHD_LOCAL_MAX_VAPS; ++r)
-				nr_try_append_radio(st, &st->local_hapd.radios[r], true,
+				nr_try_append_radio(st, NULL, &st->local_hapd.radios[r], true,
 						    NULL, req_ssid, want_high, out, max_out, &cnt);
 			for (i = 0U; i < st->node_count; ++i) {
 				const struct zmesh_node_ir *nd = &st->nodes[i];
@@ -1102,7 +1201,7 @@ static size_t zmeshd_synthesize_nr_for_node(const struct zmeshd_state *st,
 				nd_11r = node_has_11r(st, nd);
 				for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
 					/* Same-node cross-band same-SSID candidates included; module excludes self VAP BSSID */
-					nr_try_append_radio(st, &nd->radios[r], nd_11r,
+					nr_try_append_radio(st, nd, &nd->radios[r], nd_11r,
 							    NULL, req_ssid, want_high, out, max_out, &cnt);
 				}
 			}
@@ -1191,7 +1290,7 @@ ZMESHD_FUNC void zmeshd_reconcile_11k_neighbors(struct zmeshd_state *st,
 		size_t cnt;
 		if (!st->local_hapd.vaps[r].active || !rad->present || rad->disabled)
 			continue;
-		essid = effective_radio_ssid(st, rad);
+		essid = effective_radio_ssid(st, NULL, rad);
 		cnt = zmeshd_synthesize_nr_for_radio(st, rad->bssid, essid, rad->band,
 						     st->nr_scratch, ZMESH_MAX_NR_ENTRIES, &h);
 		if (st->local_hapd.vaps[r].last_nr_hash != h) {
@@ -1617,7 +1716,7 @@ ZMESHD_FUNC size_t zmeshd_collect_roam_cand_pool(struct zmeshd_state *st)
 		    !zmesh_is_valid_primary_channel(rad->band, rad->channel) ||
 		    !rad->bssid_verified || !zmesh_is_verified_unicast_bssid(rad->bssid))
 			continue;
-		essid = effective_radio_ssid(st, rad);
+		essid = effective_radio_ssid(st, NULL, rad);
 		if (!essid[0])
 			continue;
 		cb = &st->roam.cand_pool[cnt++];
@@ -1656,7 +1755,7 @@ ZMESHD_FUNC size_t zmeshd_collect_roam_cand_pool(struct zmeshd_state *st)
 			    ((rad->valid & ZMESH_RV_STATE) != 0U && !rad->up) ||
 			    !rad->bssid_verified || !zmesh_is_verified_unicast_bssid(rad->bssid))
 				continue;
-			essid = effective_radio_ssid(st, rad);
+			essid = effective_radio_ssid(st, nd, rad);
 			if (!essid[0])
 				continue;
 			cb = &st->roam.cand_pool[cnt++];

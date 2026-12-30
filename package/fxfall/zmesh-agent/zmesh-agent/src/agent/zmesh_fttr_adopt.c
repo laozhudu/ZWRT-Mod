@@ -190,9 +190,12 @@ static bool read_uci_option(const struct zmesh_fttr_adopt_ctx *fc,
 	return false;
 }
 
+/*
+ * Mesh policy option: /etc/config/zmesh first, legacy /etc/config/zte_mesh
+ * only when zmesh does not carry the option at all.
+ */
 static bool read_mesh_option(const struct zmesh_fttr_adopt_ctx *fc,
-			     const char *opt_name,
-			     char *val_out, size_t val_sz)
+			     const char *opt_name, char *val_out, size_t val_sz)
 {
 	if (read_uci_option(fc, "/etc/config/zmesh", opt_name, val_out, val_sz))
 		return true;
@@ -215,49 +218,33 @@ static bool is_safe_ifname(const char *s)
 	return true;
 }
 
+/*
+ * OLT-provided strings end up in logs, JSON and shell: keep only
+ * [A-Za-z0-9._:-] (quotes, $, (, ), ;, spaces and control bytes go).
+ */
 void zmesh_fttr_sanitize_token(char *s)
 {
-	size_t r = 0U, w = 0U;
+	size_t i, n = 0U;
 
 	if (!s)
 		return;
-	while (s[r]) {
-		unsigned char c = (unsigned char)s[r++];
-		if (c >= 0x20U && c < 0x7fU && c != '"' && c != '\\' && c != '\'' && c != '`')
-			s[w++] = (char)c;
+	for (i = 0U; s[i]; ++i) {
+		unsigned char c = (unsigned char)s[i];
+
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		    c == ':' || c == '-')
+			s[n++] = (char)c;
 	}
-	while (w > 0U && s[w - 1U] == ' ')
-		w--;
-	s[w] = '\0';
+	s[n] = '\0';
 }
 
 bool zmesh_fttr_cascade_enabled(const struct zmesh_fttr_adopt_ctx *fc)
 {
 	char val[16];
 
-	if (!fc)
-		return false;
-	return read_mesh_option(fc, "fttr_cascade", val, sizeof(val)) &&
+	return fc && read_mesh_option(fc, "fttr_cascade", val, sizeof(val)) &&
 	       strcmp(val, "1") == 0;
-}
-
-static bool extract_json_auth_ok(const char *json)
-{
-	const char *p;
-
-	if (!json)
-		return true;
-	p = strstr(json, "\"authentication_status\"");
-	if (!p)
-		return true;
-	p += 23;
-	while (*p == ' ' || *p == '\t' || *p == ':')
-		p++;
-	if (strncmp(p, "null", 4U) == 0)
-		return true;
-	if (*p == '1' && !isdigit((unsigned char)p[1]))
-		return true;
-	return false;
 }
 
 static bool extract_json_str(const char *json, const char *key, char *out, size_t cap)
@@ -485,6 +472,15 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 			(void)snprintf(reason_out, reason_sz, "local zte_mesh role=controller");
 		return true;
 	}
+	/* Wired controller (keeps its own Wi-Fi, may have no Wi-Fi profile) */
+	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
+	    strcmp(en, "1") == 0 &&
+	    read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
+	    strcmp(role, "master") == 0) {
+		if (reason_out && reason_sz > 0U)
+			(void)snprintf(reason_out, reason_sz, "local zmesh role=master");
+		return true;
+	}
 	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
 	    strcmp(en, "1") == 0 &&
 	    read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
@@ -505,7 +501,11 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 		return true;
 	}
 
-	/* 2. Active FTTR Master OLT (unless fttr_cascade='1' explicitly allows daisy-chain) */
+	/*
+	 * 2. Active FTTR Master OLT (zte-fttrd laser_on or online_count > 0).
+	 * Default is a 1:N star: a Master never adopts upstream. With
+	 * fttr_cascade='1' it may (daisy chain, br-lan STP forced on).
+	 */
 	if (!zmesh_fttr_cascade_enabled(fc) && check_fttrd_master_active(fc)) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "local zte-fttrd active Master");
@@ -525,8 +525,13 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 	if (!fc)
 		return false;
 
-	/* Query 1: STATUS\n -> olt_vendor_id, olt_equipment_id, auth_status & local ONU sn */
+	info.auth_status = -1;
+	info.auth_ok = false;
+
+	/* Query 1: STATUS\n -> olt_vendor_id, olt_equipment_id, auth state & local ONU sn */
 	if (query_pond_sock(fc->pond_sock_path, "STATUS\n", g_pond_resp, sizeof(g_pond_resp))) {
+		unsigned long auth = 0UL;
+
 		info.pond_reachable = true;
 		(void)extract_json_str(g_pond_resp, "olt_vendor_id",
 				       info.olt_vendor, sizeof(info.olt_vendor));
@@ -534,11 +539,22 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 				       info.olt_equipment_id, sizeof(info.olt_equipment_id));
 		(void)extract_json_str(g_pond_resp, "sn",
 				       info.onu_sn, sizeof(info.onu_sn));
+		/* Prefix check on the raw OLT string, then keep only safe bytes */
+		info.is_zwrt_fttr = (strncmp(info.olt_equipment_id, "ZWRT-FTTR", 9U) == 0);
 		zmesh_fttr_sanitize_token(info.olt_vendor);
 		zmesh_fttr_sanitize_token(info.olt_equipment_id);
 		zmesh_fttr_sanitize_token(info.onu_sn);
-		info.is_zwrt_fttr = (strncmp(info.olt_equipment_id, "ZWRT-FTTR", 9U) == 0);
-		info.auth_ok = extract_json_auth_ok(g_pond_resp);
+		/*
+		 * OLT authentication (LOID/password, OMCI ME 131 state): same rule as
+		 * zte-pond's AUTH_STATUS for the zte-pon hotplug event: 1 = passed,
+		 * null/absent = the OLT never ran it; any other value blocks adoption.
+		 */
+		if (extract_json_uint(g_pond_resp, "authentication_status", &auth)) {
+			info.auth_status = (auth > 255UL) ? 255 : (int)auth;
+			info.auth_ok = (auth == 1UL);
+		} else {
+			info.auth_ok = true;
+		}
 	}
 
 	/* Query 2: DATAPATH\n -> service_ready == true (implies O5 in omci_flow.c:1985) */
@@ -557,7 +573,7 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 
 	if (out)
 		*out = info;
-	return info.pond_reachable && info.is_zwrt_fttr && info.service_ready && info.auth_ok;
+	return info.pond_reachable && info.is_zwrt_fttr && info.auth_ok && info.service_ready;
 }
 
 /*
@@ -1034,6 +1050,22 @@ static int run_sh_cmd(const char *cmd)
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+/*
+ * hold: the open factory-default APs off before pon joins the bridge, so that
+ * nobody gets into the master's LAN over them. release: on again. check: let
+ * go of those the user has changed.
+ */
+#define ZMESH_WIFI_HOLD "/usr/libexec/zmesh/adopt-wifi-hold"
+
+/* A LAN change (ours or wired-lan's) still waits for its confirmation */
+static bool net_change_pending(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char pend[160];
+
+	mk_path(fc, pend, sizeof(pend), "/etc/zte-mesh-net-pending");
+	return access(pend, F_OK) == 0;
+}
+
 static __attribute__((noinline)) void backup_net_configs(const struct zmesh_fttr_adopt_ctx *fc)
 {
 	static const char *const files[] = {
@@ -1093,7 +1125,8 @@ static __attribute__((noinline)) void spawn_fttr_net_deadman(const struct zmesh_
 			}
 			(void)unlink(pend);
 			if (fc->root_prefix[0] == '\0') {
-				(void)run_sh_cmd("/etc/init.d/dnsmasq restart; /etc/init.d/network reload; "
+				(void)run_sh_cmd(ZMESH_WIFI_HOLD " release; "
+						 "/etc/init.d/dnsmasq restart; /etc/init.d/network reload; "
 						 "/usr/bin/zte-pondctl reload");
 			}
 		}
@@ -1173,6 +1206,8 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 
 	/*
 	 * Strict ordering to prevent rogue DHCP offers or IP conflict on Master LAN:
+	 * 0. Switch the open factory-default APs off (not committed) until the
+	 *    master's Wi-Fi profile is applied
 	 * 1. Disable local dhcp.lan server & RA/NDP + disable wan/wan6 auto
 	 * 2. Dynamically locate <bridge> @device[N], append <pon>, enable STP if cascade=1
 	 * 3. Switch network.lan to proto=dhcp + fttr_slave=1 (remove static ipaddr)
@@ -1181,7 +1216,7 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 	 * 4. Commit UCI, restart dnsmasq FIRST, then reload network, set pon prio=16
 	 */
 	{
-		static char g_adopt_sh[3072];
+		static char g_adopt_sh[2048];
 		const char *br = is_safe_ifname(fc->bridge) ? fc->bridge : "br-lan";
 		const char *pon = is_safe_ifname(fc->pon_ifname) ? fc->pon_ifname : "pon";
 		int cascade = zmesh_fttr_cascade_enabled(fc) ? 1 : 0;
@@ -1230,6 +1265,7 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 			br, pon, cascade);
 		if (sh_len <= 0 || (size_t)sh_len >= sizeof(g_adopt_sh))
 			return false;
+		(void)run_sh_cmd(ZMESH_WIFI_HOLD " hold");
 		(void)run_sh_cmd(g_adopt_sh);
 	}
 	return true;
@@ -1266,6 +1302,9 @@ static __attribute__((noinline)) void ensure_cascade_stp(const struct zmesh_fttr
 	(void)run_sh_cmd(g_stp_sh);
 }
 
+/* Wireless as it was before the unbind restored its backup */
+#define ZMESH_UNBIND_PRE "/tmp/zmesh-unbind-pre"
+
 bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 			      char *buf, size_t cap)
 {
@@ -1288,13 +1327,18 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 	 *    SN and LOID may have been changed since the adoption.
 	 * 4. Commit dhcp/network first, then zmesh with user_disabled=1 LAST (prevents
 	 *    procd zmesh reload trigger from racing mid-unbind while ensuring agent yields).
+	 *    Then default Wi-Fi names, with the security from before the restore.
 	 * 5. Detach <pon> from <bridge> and run dnsmasq/network/zmeshd reload in a
 	 *    1s-deferred background subshell so LuCI HTTP RPC returns cleanly first.
 	 */
 	n = snprintf(buf, cap,
 		"BR='%s'; PON='%s';"
 		"rm -f /etc/zte-mesh-net-pending /etc/zmesh/backhaul;"
+		"[ -x " ZMESH_WIFI_HOLD " ] && " ZMESH_WIFI_HOLD " release;"
 		"HAD_BAK=0; PON_FS=;"
+		/* Live Wi-Fi security, kept for wifi-default-names below */
+		"rm -rf " ZMESH_UNBIND_PRE "; mkdir -m 700 " ZMESH_UNBIND_PRE " && "
+		"  cp -f /etc/config/wireless " ZMESH_UNBIND_PRE "/wireless 2>/dev/null;"
 		"if [ -d /etc/zmesh-adopt-backup ]; then "
 		"  for f in network dhcp firewall wireless zmesh zte_mesh; do "
 		"    [ -f \"/etc/zmesh-adopt-backup/$f\" ] && "
@@ -1312,14 +1356,22 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 		"  fi; "
 		"done;"
 		"WAS_SLAVE=$(uci -q get network.lan.fttr_slave);"
+		/* Set by wired-lan: '1' LAN made a DHCP client, 'dhcp' only the server off */
+		"WIRED=$(uci -q get network.lan.mesh_wired);"
+		"uci -q delete network.lan.mesh_wired;"
 		"uci -q delete network.lan.fttr_slave 2>/dev/null || true;"
 		"if [ \"$(uci -q get network.lan.proto)\" = \"dhcp\" ] && "
-		"   { [ \"$HAD_BAK\" = \"0\" ] || [ \"$WAS_SLAVE\" = \"1\" ]; }; then "
+		"   { [ \"$HAD_BAK\" = \"0\" ] || [ \"$WAS_SLAVE\" = \"1\" ] || [ \"$WIRED\" = \"1\" ]; }; then "
 		"  uci set network.lan.proto='static'; "
 		"  uci set network.lan.ipaddr='192.168.1.1'; "
 		"  uci set network.lan.netmask='255.255.255.0'; "
+		"  uci -q delete network.lan.hostname; "
+		"  uci -q delete network.lan.reqopts; "
 		"  uci -q get network.wan >/dev/null && uci -q delete network.wan.auto; "
 		"  uci -q get network.wan6 >/dev/null && uci -q delete network.wan6.auto; "
+		"  WIRED=dhcp; "
+		"fi;"
+		"if [ \"$WIRED\" = \"dhcp\" ]; then "
 		"  uci set dhcp.lan.ignore='0'; "
 		"  uci set dhcp.lan.dhcpv4='server'; "
 		"  uci set dhcp.lan.dhcpv6='server'; "
@@ -1342,16 +1394,26 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 		"  uci set zte_mesh.global.user_disabled='1'; "
 		"  uci commit zte_mesh 2>/dev/null || true; "
 		"fi;"
+		/* Default Wi-Fi names, security as before the backup restore */
+		"W=/usr/libexec/zmesh/wifi-default-names;"
+		"[ -x $W ] && $W --keep-from " ZMESH_UNBIND_PRE ";"
+		"rm -rf " ZMESH_UNBIND_PRE ";"
 		"ip link set \"$PON\" nomaster 2>/dev/null || brctl delif \"$BR\" \"$PON\" 2>/dev/null || true;"
-		"( sleep 1; /etc/init.d/dnsmasq restart; /etc/init.d/network reload; "
-		"  /etc/init.d/zmeshd restart ) >/dev/null 2>&1 </dev/null &",
+		/* Legacy driver only. NNP derives bridging from the PON flow set. */
+		"P=/sys/module/npu_pon/parameters/l2br_gpon_untagged;"
+		"[ -w \"$P\" ] && echo N > \"$P\";"
+		/* dropbear/firewall/wifi follow the move to the rescue address */
+		"( sleep 1; /etc/init.d/dnsmasq restart; /etc/init.d/odhcpd reload; "
+		"  /etc/init.d/network reload; /etc/init.d/zmeshd restart; sleep 2; "
+		"  /etc/init.d/dropbear reload; /etc/init.d/firewall reload; "
+		"  /sbin/wifi reload ) >/dev/null 2>&1 </dev/null &",
 		br, pon);
 	return n > 0 && (size_t)n < cap;
 }
 
 bool zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
 {
-	static char g_unbind_sh[3072];
+	static char g_unbind_sh[3584];
 
 	if (!fc)
 		return false;
@@ -1475,6 +1537,118 @@ void zmesh_fttr_populate_sn(const struct zmesh_fttr_adopt_ctx *fc,
 		(void)snprintf(ag->gpon_sn, sizeof(ag->gpon_sn), "%.23s", info.onu_sn);
 }
 
+#define ZMESH_PON_FTTR_STATE  "/tmp/zte-pon-fttr.state"
+#define ZMESH_L2BR_PARAM      "/sys/module/npu_pon/parameters/l2br_gpon_untagged"
+
+/* Only the legacy driver exposes this switch. Never create a missing node. */
+static bool write_flag_file(const char *path, char want)
+{
+	char cur[8], out[2] = { want, '\n' };
+	int fd;
+	ssize_t n;
+
+	if (read_line_file(path, cur, sizeof(cur)) && cur[0] == want)
+		return true;
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	do {
+		n = write(fd, out, sizeof(out));
+	} while (n < 0 && errno == EINTR);
+	return close(fd) == 0 && n == (ssize_t)sizeof(out);
+}
+
+/*
+ * Parse the KEY=VALUE state file zte-pond rewrites on every zte-pon hotplug
+ * event, so a daemon that started after the event still sees it.
+ */
+static __attribute__((noinline)) bool read_pon_fttr_state(const struct zmesh_fttr_adopt_ctx *fc,
+				char *action, size_t action_sz,
+				char *olt, size_t olt_sz,
+				bool *auth_ok)
+{
+	char path[256], line[96];
+	FILE *fp;
+
+	action[0] = '\0';
+	olt[0] = '\0';
+	*auth_ok = false;
+	mk_path(fc, path, sizeof(path), ZMESH_PON_FTTR_STATE);
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+	while (fgets(line, sizeof(line), fp)) {
+		size_t n = strlen(line);
+
+		while (n > 0U && (line[n - 1U] == '\n' || line[n - 1U] == '\r'))
+			line[--n] = '\0';
+		if (strncmp(line, "ACTION=", 7U) == 0)
+			(void)snprintf(action, action_sz, "%.23s", line + 7);
+		else if (strncmp(line, "OLT_EQUIPMENT_ID=", 17U) == 0)
+			(void)snprintf(olt, olt_sz, "%.31s", line + 17);
+		else if (strncmp(line, "AUTH_STATUS=", 12U) == 0)
+			*auth_ok = (strcmp(line + 12, "1") == 0);
+	}
+	fclose(fp);
+	zmesh_fttr_sanitize_token(action);
+	zmesh_fttr_sanitize_token(olt);
+	return action[0] != '\0';
+}
+
+__attribute__((noinline))
+char zmesh_fttr_sync_l2br(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char action[24], olt[32], path[256];
+	bool auth_ok = false;
+	char want;
+
+	if (!fc)
+		return 0;
+	/* NNP owns this decision internally. Avoid polling the legacy state
+	 * file when there is no explicit module parameter to update.
+	 */
+	mk_path(fc, path, sizeof(path), ZMESH_L2BR_PARAM);
+	if (access(path, F_OK) != 0 || !zmesh_fttr_is_pon_bridged(fc))
+		return 0;
+	if (!read_pon_fttr_state(fc, action, sizeof(action), olt, sizeof(olt), &auth_ok))
+		return 0;
+	if (strcmp(action, "fttr_ready") == 0 && auth_ok &&
+	    strncmp(olt, "ZWRT-FTTR", 9U) == 0)
+		want = 'Y';
+	else
+		want = 'N';
+	return write_flag_file(path, want) ? want : 0;
+}
+
+/*
+ * /etc/config/wireless was written while the default APs are held off: an AP
+ * the user has set up has to come on, and a plain "uci commit wireless" has
+ * taken the uncommitted disabled='1' along. That commit causes no event, so
+ * look at the file.
+ */
+static __attribute__((noinline)) void wifi_hold_follow_config(struct zmesh_fttr_adopt_ctx *fc)
+{
+	char path[160];
+	struct stat st;
+	uint64_t mtime_ns;
+
+	mk_path(fc, path, sizeof(path), "/tmp/zmesh-adopt-wifi-hold");
+	if (access(path, F_OK) != 0) {
+		fc->hold_cfg_ino = 0U;
+		return;
+	}
+	mk_path(fc, path, sizeof(path), "/etc/config/wireless");
+	if (stat(path, &st) != 0)
+		return;
+	mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
+	if ((uint64_t)st.st_ino == fc->hold_cfg_ino && mtime_ns == fc->hold_cfg_mtime_ns)
+		return;
+	fc->hold_cfg_ino      = (uint64_t)st.st_ino;
+	fc->hold_cfg_mtime_ns = mtime_ns;
+	if (!fc->dry_run && fc->root_prefix[0] == '\0')
+		(void)run_sh_cmd(ZMESH_WIFI_HOLD " check");
+}
+
 void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 			   struct zmesh_agent_ctx *ag,
 			   uint64_t now_ms,
@@ -1488,6 +1662,7 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		return;
 
 	reason[0] = '\0';
+	wifi_hold_follow_config(fc);
 
 	/* If awaiting 2PC network confirmation after bridging `pon`, check DHCP + Controller */
 	if (fc->state == ZMESH_FTTR_ST_ADOPTING_2PC) {
@@ -1503,6 +1678,9 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 				fprintf(stderr, "zmesh-agent[fttr]: %s\n", fc->last_reason);
 			return;
 		}
+		/* netifd may only now have put pon into br-lan (after the hook gave up) */
+		(void)zmesh_fttr_sync_l2br(fc);
+		ensure_cascade_stp(fc);
 		/* A stale pin is from before this adoption: not proof of a path */
 		if (ag->controller_pinned && !ag->controller_pin_stale &&
 		    has_valid_bridge_ipv4(fc)) {
@@ -1534,6 +1712,7 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 	/* If `pon` is already bridged into br-lan, mark adopted and keep GPON SN + cascade STP synced */
 	if (zmesh_fttr_is_pon_bridged(fc)) {
 		zmesh_fttr_adopt_close(fc);
+		(void)zmesh_fttr_sync_l2br(fc);
 		ensure_cascade_stp(fc);
 		if (!ag->gpon_sn[0])
 			zmesh_fttr_populate_sn(fc, ag);
@@ -1554,11 +1733,12 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		zmesh_fttr_adopt_close(fc);
 		fc->state = ZMESH_FTTR_ST_IDLE;
 		(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
-			       "L1 wait: pond=%d fttr=%d ready=%d auth=%d eq=%s",
+			       "L1 wait: pond=%d fttr=%d auth=%d ready=%d carrier=%d eq=%.31s",
 			       fc->last_l1.pond_reachable ? 1 : 0,
 			       fc->last_l1.is_zwrt_fttr ? 1 : 0,
+			       fc->last_l1.auth_status,
 			       fc->last_l1.service_ready ? 1 : 0,
-			       fc->last_l1.auth_ok ? 1 : 0,
+			       fc->last_l1.pon_carrier ? 1 : 0,
 			       fc->last_l1.olt_equipment_id);
 		return;
 	}
@@ -1581,7 +1761,7 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 	}
 
 	fc->state = ZMESH_FTTR_ST_PROBING_L3;
-	if (fc->probe_rx_ctrl_cnt > 0U) {
+	if (fc->probe_rx_ctrl_cnt > 0U && !net_change_pending(fc)) {
 		/* Controller confirmed on `pon`! Execute atomic adoption */
 		char mac_s[18];
 		zmesh_format_mac(fc->ctrl_mac, mac_s);
@@ -1611,6 +1791,123 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 			       fc->pon_ifname, (unsigned)fc->probe_tx_cnt,
 			       (unsigned)fc->probe_rx_ctrl_cnt);
 	}
+}
+
+/* One option of config interface 'lan' in /etc/config/network */
+static __attribute__((noinline)) bool read_lan_option(const struct zmesh_fttr_adopt_ctx *fc,
+						      const char *name, char *out, size_t cap)
+{
+	char path[256];
+	FILE *fp;
+	bool in_lan = false, found = false;
+
+	out[0] = '\0';
+	mk_path(fc, path, sizeof(path), "/etc/config/network");
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+	while (!found && fgets(g_net_line, sizeof(g_net_line), fp)) {
+		char t1[16], t2[32], rest[64];
+
+		t1[0] = t2[0] = rest[0] = '\0';
+		if (sscanf(g_net_line, " %15s %31s %63[^\n]", t1, t2, rest) < 2)
+			continue;
+		uci_unquote(t2);
+		uci_unquote(rest);
+		if (strcmp(t1, "config") == 0)
+			in_lan = strcmp(t2, "interface") == 0 && strcmp(rest, "lan") == 0;
+		else if (in_lan && strcmp(t1, "option") == 0 && strcmp(t2, name) == 0) {
+			(void)snprintf(out, cap, "%.*s", (int)(cap - 1U), rest);
+			found = true;
+		}
+	}
+	fclose(fp);
+	return found;
+}
+
+/* Start a shell command that may take a minute and outlives this process */
+static void spawn_sh_cmd(const char *cmd)
+{
+	pid_t pid = fork();
+	int st = 0;
+
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		int fd;
+
+		(void)setsid();
+		if (fork() != 0)
+			_exit(0);
+		for (fd = 3; fd < 64; ++fd)
+			(void)close(fd);
+		_exit(run_sh_cmd(cmd) == 0 ? 0 : 1);
+	}
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+}
+
+#define ZMESH_WIRED_LAN         "/usr/libexec/zmesh/wired-lan"
+#define WIRED_LAN_POLL_MS       3000ULL
+#define WIRED_LAN_CHECK_MS      60000ULL
+#define WIRED_LAN_BACKOFF_MIN_S 120U
+#define WIRED_LAN_BACKOFF_MAX_S 1800U
+
+zmesh_wired_lan_act_t zmesh_wired_lan_tick(struct zmesh_fttr_adopt_ctx *fc,
+					   const struct zmesh_agent_ctx *ag,
+					   uint64_t now_ms)
+{
+	char proto[16], mark[8], role[24], cmd[96];
+	zmesh_wired_lan_act_t act;
+	bool live, fibre;
+
+	if (!fc || !ag)
+		return ZMESH_WIRED_LAN_NONE;
+	live = ag->controller_pinned && !ag->controller_pin_stale;
+	/* The controller coming back is worth a look at once (rescue address) */
+	if (now_ms < fc->wired_next_ms && live == fc->wired_live)
+		return ZMESH_WIRED_LAN_NONE;
+	if (now_ms >= fc->wired_next_ms)
+		fc->wired_next_ms = now_ms + WIRED_LAN_POLL_MS;
+	fc->wired_live = live;
+
+	if (fc->state == ZMESH_FTTR_ST_ADOPTING_2PC ||
+	    !is_safe_ifname(fc->bridge) || !read_lan_option(fc, "proto", proto, sizeof(proto)))
+		return ZMESH_WIRED_LAN_NONE;
+	/* Adopted over the fibre: the LAN is set up already, only look after the lease */
+	fibre = zmesh_fttr_is_pon_bridged(fc);
+	mark[0] = '\0';
+	(void)read_lan_option(fc, fibre ? "fttr_slave" : "mesh_wired", mark, sizeof(mark));
+
+	if (strcmp(mark, "1") == 0 && strcmp(proto, "dhcp") == 0) {
+		act = ZMESH_WIRED_LAN_CHECK;
+		fc->wired_backoff_s = 0U;
+		fc->wired_next_ms = now_ms + WIRED_LAN_CHECK_MS;
+	} else if (fibre) {
+		return ZMESH_WIRED_LAN_NONE;
+	} else {
+		if (mark[0] || strcmp(proto, "static") != 0 ||
+		    /* configured: the controller let this unit in and sent its Wi-Fi */
+		    !live || !ag->configured || ag->controller_new ||
+		    now_ms < fc->wired_retry_ms || net_change_pending(fc) ||
+		    !read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) ||
+		    strcmp(role, "agent") != 0 || zmesh_fttr_should_yield(fc, NULL, 0U))
+			return ZMESH_WIRED_LAN_NONE;
+		act = ZMESH_WIRED_LAN_ADOPT;
+		/* It may have refused or gone back: try again, less and less often */
+		fc->wired_backoff_s = fc->wired_backoff_s ? fc->wired_backoff_s * 2U :
+				      WIRED_LAN_BACKOFF_MIN_S;
+		if (fc->wired_backoff_s > WIRED_LAN_BACKOFF_MAX_S)
+			fc->wired_backoff_s = WIRED_LAN_BACKOFF_MAX_S;
+		fc->wired_retry_ms = now_ms + (uint64_t)fc->wired_backoff_s * 1000ULL;
+	}
+	if (fc->dry_run || fc->root_prefix[0] != '\0')
+		return act;
+	(void)snprintf(cmd, sizeof(cmd), ZMESH_WIRED_LAN " '%.15s' %s", fc->bridge,
+		       act == ZMESH_WIRED_LAN_ADOPT ? "adopt" :
+		       live ? "check live" : "check lost");
+	spawn_sh_cmd(cmd);
+	return act;
 }
 
 static void pair_mk_path(const char *root_prefix, char *dst, size_t cap,

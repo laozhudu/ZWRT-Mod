@@ -148,11 +148,81 @@ ZMESHD_FUNC void init_default_roam_cfg(struct zmeshd_roam_cfg *rc)
 	rc->fast_roam_offload   = true;
 }
 
+/* Cut s to at most max bytes, not inside a UTF-8 sequence */
+static void utf8_trunc(char *s, size_t max)
+{
+	size_t n = strlen(s);
+
+	if (n <= max)
+		return;
+	n = max;
+	while (n > 0U && ((unsigned char)s[n] & 0xC0U) == 0x80U)
+		n--;
+	s[n] = '\0';
+}
+
+/*
+ * Split-band fronthaul (dual-band unification off) from the options as the
+ * user set them, against the current 2.4G values, by the rule
+ * sync-local-wifi applies to this unit's radios:
+ *   5G: ssid_5g, else ssid cut to fit + essid_suffix; key and encryption,
+ *       each else the 2.4G one.
+ *   6G (ssid_5gh): its own SSID, key and encryption, each else the 5G one;
+ *       no ssid_5gh: 6G runs the 5G values, a leftover key is not used.
+ * Every 5G radio of a node takes the 5G values: the 1905 band of a radio
+ * does not tell a second 5G radio apart.
+ * Run at start (again after the CLI, which sets the 2.4G values), on reload
+ * and after a sync RPC.
+ */
+ZMESHD_FUNC void split_band_resolve(struct zmeshd_state *st)
+{
+	struct zmesh_intent_ir *in = &st->intent;
+	const char *sfx = st->fh_cfg.essid_suffix[0] ? st->fh_cfg.essid_suffix : "-5G";
+	const char *k5 = st->band_cfg.passphrase_5g;
+	size_t n;
+
+	memcpy(in->ssid_5g, st->band_cfg.ssid_5g, sizeof(in->ssid_5g));
+	memcpy(in->passphrase_5g, st->band_cfg.passphrase_5g, sizeof(in->passphrase_5g));
+	in->akm_mask_5g = st->band_cfg.akm_mask_5g;
+	memcpy(in->ssid_5gh, st->band_cfg.ssid_5gh, sizeof(in->ssid_5gh));
+	memcpy(in->passphrase_5gh, st->band_cfg.passphrase_5gh, sizeof(in->passphrase_5gh));
+	in->akm_mask_5gh = st->band_cfg.akm_mask_5gh;
+	if (!in->split_band)
+		return;
+
+	if (!in->ssid_5g[0]) {
+		memcpy(in->ssid_5g, in->ssid, sizeof(in->ssid_5g));
+		utf8_trunc(in->ssid_5g, 32U - strlen(sfx));
+		n = strlen(in->ssid_5g);
+		(void)snprintf(in->ssid_5g + n, sizeof(in->ssid_5g) - n, "%s", sfx);
+	}
+	if (!k5[0])
+		k5 = in->passphrase;
+	if (in->akm_mask_5g == 0U)
+		in->akm_mask_5g = in->akm_mask;
+	/* An open band holds no key, also not the 2.4G one it would follow */
+	(void)snprintf(in->passphrase_5g, sizeof(in->passphrase_5g), "%s",
+		       (in->akm_mask_5g & ZMESH_AKM_OPEN) != 0U ? "" : k5);
+
+	if (!in->ssid_5gh[0]) {
+		zmesh_wipe_secret(in->passphrase_5gh, sizeof(in->passphrase_5gh));
+		in->akm_mask_5gh = 0U;
+		return;
+	}
+	if (in->akm_mask_5gh == 0U)
+		in->akm_mask_5gh = in->akm_mask_5g;
+	if ((in->akm_mask_5gh & ZMESH_AKM_OPEN) != 0U)
+		in->passphrase_5gh[0] = '\0';
+	else if (!in->passphrase_5gh[0])
+		(void)snprintf(in->passphrase_5gh, sizeof(in->passphrase_5gh), "%s", k5);
+}
+
 static void fh_bss_set(struct zmesh_host_bss *b, const char *ssid,
 		       const char *pass, uint8_t akm, uint8_t kind)
 {
 	memset(b, 0, sizeof(*b));
-	(void)snprintf(b->ssid, sizeof(b->ssid), "%.32s", ssid ? ssid : "");
+	if (ssid)
+		memcpy(b->ssid, ssid, strnlen(ssid, sizeof(b->ssid) - 1U));
 	/* An open BSS holds no key: split-band 5G could inherit the 2.4G one */
 	if (pass && (akm & ZMESH_AKM_OPEN) == 0U)
 		(void)snprintf(b->passphrase, sizeof(b->passphrase), "%.64s", pass);
@@ -323,6 +393,7 @@ static void load_fronthaul_config(struct zmeshd_state *st, const char *buf)
 				(unsigned)ZMESH_HOST_ACL_MAX);
 	}
 	zmesh_wipe_secret(k, sizeof(k));
+	split_band_resolve(st);
 	fronthaul_rebuild(st);
 }
 
@@ -681,7 +752,8 @@ static void sync_state_from_v3_ac_store(struct zmeshd_state *st)
 	ac = st->mgmt->active;
 	if (ac->bridge[0])
 		(void)snprintf(st->bridge, sizeof(st->bridge), "%.31s", ac->bridge);
-	for (i = 0U; i < ac->profile_count; ++i) {
+	/* Simple settings: load_json_config() has read them, with their 5G / 6G part */
+	for (i = 0U; !ac->flat && i < ac->profile_count; ++i) {
 		const struct zmesh_wlan_profile *p = &ac->profiles[i];
 		if (!p->enabled || p->vlan_id != 0U || !p->ssid[0])
 			continue;
@@ -810,17 +882,17 @@ ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path
 	if (json_get_str(buf, "encryption", s, sizeof(s)) && s[0])
 		st->intent.akm_mask = parse_encryption_akm(s);
 	if (json_get_str(buf, "ssid_5g", s, sizeof(s)))
-		(void)snprintf(st->intent.ssid_5g, sizeof(st->intent.ssid_5g), "%.32s", s);
+		(void)snprintf(st->band_cfg.ssid_5g, sizeof(st->band_cfg.ssid_5g), "%.32s", s);
 	if (json_get_str(buf, "passphrase_5g", s, sizeof(s)))
-		(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "%.64s", s);
+		(void)snprintf(st->band_cfg.passphrase_5g, sizeof(st->band_cfg.passphrase_5g), "%.64s", s);
 	if (json_get_str(buf, "encryption_5g", s, sizeof(s)))
-		st->intent.akm_mask_5g = s[0] ? parse_encryption_akm(s) : 0U;
+		st->band_cfg.akm_mask_5g = s[0] ? parse_encryption_akm(s) : 0U;
 	if (json_get_str(buf, "ssid_5gh", s, sizeof(s)))
-		(void)snprintf(st->intent.ssid_5gh, sizeof(st->intent.ssid_5gh), "%.32s", s);
+		(void)snprintf(st->band_cfg.ssid_5gh, sizeof(st->band_cfg.ssid_5gh), "%.32s", s);
 	if (json_get_str(buf, "passphrase_5gh", s, sizeof(s)))
-		(void)snprintf(st->intent.passphrase_5gh, sizeof(st->intent.passphrase_5gh), "%.64s", s);
+		(void)snprintf(st->band_cfg.passphrase_5gh, sizeof(st->band_cfg.passphrase_5gh), "%.64s", s);
 	if (json_get_str(buf, "encryption_5gh", s, sizeof(s)))
-		st->intent.akm_mask_5gh = s[0] ? parse_encryption_akm(s) : 0U;
+		st->band_cfg.akm_mask_5gh = s[0] ? parse_encryption_akm(s) : 0U;
 	if (!st->cli_ubus_pass_set && json_get_str(buf, "ubus_pass", s, sizeof(s)))
 		(void)snprintf(st->default_pass, sizeof(st->default_pass), "%.64s", s);
 	if (json_get_str(buf, "mod_dir", s, sizeof(s)) && s[0])
@@ -1129,6 +1201,7 @@ static void node_slot_init(struct zmeshd_state *st, size_t idx)
 	size_t k;
 
 	st->node_client_cnt[idx] = 0U;
+	st->node_wsc_rf[idx] = 0U;
 	memset(&st->node_renew[idx], 0, sizeof(st->node_renew[idx]));
 	memset(&st->node_ext[idx], 0, sizeof(st->node_ext[idx]));
 	memset(&st->roam.node_sched[idx], 0, sizeof(st->roam.node_sched[idx]));
@@ -1151,6 +1224,7 @@ ZMESHD_FUNC void node_slot_remove(struct zmeshd_state *st, size_t idx)
 		SLOT_MOVE(st->node_client_cnt);
 		SLOT_MOVE(st->node_ft_pushed);
 		SLOT_MOVE(st->node_ft_mdid);
+		SLOT_MOVE(st->node_wsc_rf);
 		SLOT_MOVE(st->node_renew);
 		SLOT_MOVE(st->node_ext);
 		SLOT_MOVE(st->roam.node_sched);
@@ -1300,10 +1374,12 @@ ZMESHD_FUNC void set_node_cred(struct zmeshd_state *st,
 	st->creds[free_idx].cred.port = port ? port : 80U;
 	(void)snprintf(st->creds[free_idx].cred.username,
 		       sizeof(st->creds[free_idx].cred.username),
-		       "%s", (user && user[0]) ? user : st->default_user);
+		       "%.*s", (int)sizeof(st->creds[free_idx].cred.username) - 1,
+		       (user && user[0]) ? user : st->default_user);
 	(void)snprintf(st->creds[free_idx].cred.password,
 		       sizeof(st->creds[free_idx].cred.password),
-		       "%s", pass ? pass : st->default_pass);
+		       "%.*s", (int)sizeof(st->creds[free_idx].cred.password) - 1,
+		       pass ? pass : st->default_pass);
 	st->creds[free_idx].cred.has_explicit = true;
 }
 
@@ -1400,6 +1476,22 @@ static bool can_override_node_proto(const struct zmeshd_state *st,
 	       proto_specificity_tier(&st->ir, dst->proto_id);
 }
 
+/* A module may reconnect a node directly, or its first report may arrive
+ * before age_nodes() notices the return. Reset the old path exactly once. */
+ZMESHD_FUNC void node_begin_backhaul_session(struct zmeshd_state *st, size_t idx)
+{
+	struct zmesh_node_ir *nd = &st->nodes[idx];
+	struct zmesh_node_ext *ext = &st->node_ext[idx];
+
+	if (nd->online && !ext->backhaul_stale)
+		return;
+	nd->link_tier = 0U;
+	nd->hops = 0U;
+	nd->backhaul = ZMESH_LINK_WIRED;
+	ext->fdb_port[0] = '\0';
+	ext->backhaul_stale = false;
+}
+
 ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 			   const struct zmesh_node_ir *in,
 			   bool *is_new_out)
@@ -1457,18 +1549,19 @@ ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 		if (in->tx_status[0])
 			(void)snprintf(dst->tx_status, sizeof(dst->tx_status), "%s", in->tx_status);
 		dst->role = in->role;
+		node_begin_backhaul_session(st, (size_t)idx);
 		/* Only the node itself knows; other frames say wired */
 		if (in->link_tier != 0U)
 			dst->link_tier = in->link_tier;
-		if (dst->link_tier != 0U) {
-			dst->backhaul = (zmesh_backhaul_tier_t)(dst->link_tier - 1U);
-		} else if (!(in->backhaul == ZMESH_LINK_WIRED &&
-			     dst->backhaul == ZMESH_LINK_WIFI_4ADDR)) {
-			/* Keep FDB-detected 4-addr WDS wireless backhaul until FDB sees wired again */
-			dst->backhaul = in->backhaul;
-		}
 		if (in->hops > 0U)
 			dst->hops = in->hops;
+		if (dst->link_tier || dst->hops > 1U || in->backhaul != ZMESH_LINK_WIRED)
+			st->node_ext[idx].fdb_port[0] = '\0';
+		if (dst->link_tier != 0U)
+			dst->backhaul = (zmesh_backhaul_tier_t)(dst->link_tier - 1U);
+		else if (!zmeshd_datapath_is_wds_if(st->node_ext[idx].fdb_port))
+			/* Ordinary discovery frames must not flap a detected WDS link. */
+			dst->backhaul = in->backhaul;
 		if (in->link_rssi_dbm < 0)
 			dst->link_rssi_dbm = in->link_rssi_dbm;
 		if (in->link_tx_mbps > 0U)
@@ -1601,6 +1694,8 @@ ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 	if (st->node_count >= ZMESH_MAX_NODES)
 		return -1;
 	st->nodes[st->node_count] = *in;
+	if (in->link_tier != 0U)
+		st->nodes[st->node_count].backhaul = (zmesh_backhaul_tier_t)(in->link_tier - 1U);
 	st->nodes[st->node_count].online = true;
 	st->nodes[st->node_count].rx_packets = 1U;
 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
@@ -1857,6 +1952,7 @@ ZMESHD_FUNC struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 		nd = &st->nodes[idx];
 		if (can_override_node_proto(st, nd, proto_id))
 			node_set_proto(st, (size_t)idx, proto_id);
+		node_begin_backhaul_session(st, (size_t)idx);
 		nd->online = true;
 		nd->rx_packets++;
 		nd->last_seen_ms = zmesh_mono_ms();

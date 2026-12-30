@@ -1437,6 +1437,80 @@ zmesh_err_t zmesh_1905_build_oper_chan_report(uint8_t *buf, size_t cap, size_t *
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
+/* Preserve standard metrics for older peers. Each complete reply, including
+ * the optional parallel vector and EOM, must fit without fragmentation. */
+static void put_sta_metrics(struct zmesh_cmdu_writer *w,
+			    const struct zmesh_sta_metric_ir *stas, size_t count,
+			    const uint8_t filter[6], size_t *next, uint8_t missing_rcpi)
+{
+	uint8_t caps[ZMESH_MAX_AGENT_STAS];
+	bool have_caps = false;
+	size_t i, sent = 0U, start;
+
+	if (!stas || !count)
+		return;
+	if (count > ZMESH_MAX_AGENT_STAS)
+		count = ZMESH_MAX_AGENT_STAS;
+	if (filter && zmesh_mac_is_zero(filter))
+		filter = NULL;
+	start = (!filter && *next < count) ? *next : 0U;
+	for (i = 0U; i < count; ++i) {
+		const struct zmesh_sta_metric_ir *s = &stas[(start + i) % count];
+		uint8_t slm[26];
+		uint8_t data;
+		size_t need;
+
+		if (filter && memcmp(filter, s->mac, 6U) != 0)
+			continue;
+		data = (s->wifi_gen >= 4U && s->wifi_gen <= 7U) ? s->wifi_gen : 0U;
+		if (s->rrm_capable)
+			data |= ZMESH_STA_RRM;
+		if (s->btm_capable)
+			data |= ZMESH_STA_BTM;
+		need = w->len + 3U + sizeof(slm) + 3U;
+		if (need > w->cap)
+			break;
+		if ((have_caps || data) && need + 3U + ZMESH_EXT_HDR_LEN + sent + 1U > w->cap) {
+			if (sent)
+				break;
+			data = 0U; /* even a tiny buffer can carry a standard row */
+		}
+		memcpy(slm, s->mac, 6U);
+		slm[6] = 1U;
+		memcpy(slm + 7U, s->bssid, 6U);
+		put_be32(slm + 13U, 50U);
+		put_be32(slm + 17U, (uint32_t)s->tx_mbps);
+		put_be32(slm + 21U, (uint32_t)s->rx_mbps);
+		slm[25] = s->rcpi ? s->rcpi : missing_rcpi;
+		if (zmesh_cmdu_put_tlv(w, ZMESH_TLV_ASSOC_STA_LINK_METRIC, slm,
+				       sizeof(slm)) != ZMESH_OK)
+			break;
+		caps[sent++] = data;
+		have_caps = have_caps || data != 0U;
+	}
+	if (have_caps)
+		(void)put_ext_tlv(w, ZMESH_EXT_SUB_STA_CAPS, 0U, caps, (uint16_t)sent);
+	/* A single-STA query must not advance an all-STA round robin. */
+	if (!filter)
+		*next = (i < count) ? (start + i) % count : 0U;
+}
+
+zmesh_err_t zmesh_1905_build_sta_metrics_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					      uint16_t mid,
+					      const struct zmesh_sta_metric_ir *stas,
+					      size_t sta_count, const uint8_t filter[6])
+{
+	static size_t next_sta;
+	struct zmesh_cmdu_writer w;
+
+	if (cap > ZMESH_1905_MTU)
+		cap = ZMESH_1905_MTU;
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_ASSOC_STA_METRICS_R, mid,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	put_sta_metrics(&w, stas, sta_count, filter, &next_sta, 120U);
+	return zmesh_cmdu_finish(&w, out_len);
+}
+
 zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *out_len,
 					     uint16_t mid,
 					     const struct zmesh_radio_ir *radios,
@@ -1446,7 +1520,7 @@ zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *o
 {
 	static size_t next_sta;
 	struct zmesh_cmdu_writer w;
-	size_t i, j, n;
+	size_t i, j;
 
 	if (cap > ZMESH_1905_MTU)
 		cap = ZMESH_1905_MTU;
@@ -1479,24 +1553,7 @@ zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *o
 		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_METRICS, apm, 13U);
 	}
 
-	/* More clients than fit in one frame: the next answer goes on from there */
-	n = stas ? ((sta_count < ZMESH_MAX_AGENT_STAS) ? sta_count : ZMESH_MAX_AGENT_STAS) : 0U;
-	if (next_sta >= n)
-		next_sta = 0U;
-	for (i = 0U; i < n && w.len + 3U + 26U + 3U <= cap; ++i) {
-		const struct zmesh_sta_metric_ir *s = &stas[(next_sta + i) % n];
-		uint8_t slm[26];
-
-		memcpy(slm, s->mac, 6U);
-		slm[6] = 1U;
-		memcpy(slm + 7U, s->bssid, 6U);
-		put_be32(slm + 13U, 50U); /* 50ms measurement age */
-		put_be32(slm + 17U, (uint32_t)s->tx_mbps);
-		put_be32(slm + 21U, (uint32_t)s->rx_mbps);
-		slm[25] = s->rcpi ? s->rcpi : 255U; /* 255: not measured */
-		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_ASSOC_STA_LINK_METRIC, slm, 26U);
-	}
-	next_sta = (i < n) ? (next_sta + i) % n : 0U;
+	put_sta_metrics(&w, stas, sta_count, NULL, &next_sta, 255U);
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
@@ -1875,14 +1932,27 @@ zmesh_err_t zmesh_wsc_parse_m1_tlv(const uint8_t *wsc_val, size_t wsc_len,
 	return ZMESH_OK;
 }
 
-/* The radio settings extension of an M2 as zmeshd writes it, from sess->rcfg */
+/* The ZMesh extensions of an M2 as zmeshd writes them, from sess->bh and sess->rcfg */
 static bool wsc_put_zmesh_ext(uint8_t *buf, size_t cap, size_t *off,
 			      const struct zmesh_wsc_session *sess)
 {
-	uint8_t v[9U + ZMESH_MAX_RADIO_CFG * 11U] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1,
-						      ZMESH_EXT_OUI_2 };
+	uint8_t v[7U + 32U + 63U] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2 };
 	size_t n, i;
 
+	if (sess->bh.present) {
+		size_t id_l = strnlen(sess->bh.mesh_id, 32U);
+		size_t key_l = strnlen(sess->bh.key, 63U);
+
+		v[3] = WSC_ZMESH_BACKHAUL;
+		v[4] = sess->bh.mode;
+		v[5] = sess->bh.channel;
+		v[6] = (uint8_t)id_l;
+		memcpy(v + 7, sess->bh.mesh_id, id_l);
+		memcpy(v + 7 + id_l, sess->bh.key, key_l);
+		if (!wsc_put_attr(buf, cap, off, WSC_ATTR_VENDOR_EXT, v,
+				  (uint16_t)(7U + id_l + key_l)))
+			return false;
+	}
 	if (sess->acl.present) {
 		uint8_t a[7U + ZMESH_WSC_MAX_ACL * 6U] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1,
 							   ZMESH_EXT_OUI_2, WSC_ZMESH_ACL, 1U };
@@ -2013,6 +2083,8 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_PUBLIC_KEY, sess->dh_pub, ZMESH_MODP1536_LEN) ||
 		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_AUTH_TYPE_FLAGS, 0x0063U) ||
 		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_TYPE_FLAGS, 0x0009U) ||
+		    (intent->band_mask != 0U &&
+		     !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_RF_BANDS, intent->band_mask)) ||
 		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_SETTINGS,
 				  enc, (uint16_t)(16U + enc_len)))
 			return ZMESH_ERR_NOSPC;

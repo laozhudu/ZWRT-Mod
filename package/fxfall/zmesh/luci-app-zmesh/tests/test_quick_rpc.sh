@@ -15,7 +15,7 @@ RPC="${RPC:-$HERE/../root/usr/share/rpcd/ucode/luci.zmesh}"
 UCODE="${UCODE:-ucode}"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/etc" "$T/save"
+mkdir -p "$T/etc" "$T/save" "$T/modules.d" "$T/sys/mt7915e/parameters" "$T/sys/mt7996e/parameters"
 : > "$T/sock"
 : > "$T/etc/wireless"
 cat > "$T/zmesh-ctl" <<EOS
@@ -28,11 +28,17 @@ echo '{"jsonrpc":"2.0","result":{"ok":true}}'
 EOS
 chmod +x "$T/zmesh-ctl"
 sed -e "s|^import { connect } from 'ubus';|const connect = () => null;|" \
+    -e "s|/etc/modules\\.d/|$T/modules.d/|g" \
+    -e "s|/sys/module/|$T/sys/|g" \
+    -e "s|/etc/zmesh-woe-off\\.|$T/zmesh-woe-off.|g" \
+    -e "s|/etc/\\.zmesh-wed-|$T/.zmesh-wed-|g" \
     -e "s|^const CTL_BIN = .*|const CTL_BIN = '$T/zmesh-ctl';|" \
     -e "s|^const SOCK_PATH = .*|const SOCK_PATH = '$T/sock';|" \
     -e "s|\([^_a-z]\)cursor()|\1cursor('$T/etc', '$T/save')|g" \
     -e "s|^function sync_local_wifi(force) {|&\n\tglobal.__sync++; return;|" \
-    -e "s|^function ensure_zmeshd(want_en, wait_ready, sync_ssid) {|&\n\treturn true;|" \
+    -e "s|^function ensure_zmeshd(want_en, wait_ready, sync_ssid) {|&\n\tglobal.__ensure++; return true;|" \
+    -e "s|^function kick_zmesh_agent() {|&\n\tglobal.__kick++; return;|" \
+    -e "s|^function agent_running() {|&\n\treturn global.__agent;|" \
     -e "s|^function guest_possible() {|&\n\treturn global.__router;|" \
     -e "s|^function sched_state() {|&\n\treturn global.__sched;|" \
     -e "s|^function sched_reload() {|&\n\tglobal.__sched_reload++; return;|" \

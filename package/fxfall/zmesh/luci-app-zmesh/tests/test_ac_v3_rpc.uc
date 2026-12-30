@@ -13,10 +13,10 @@ function check(cond, what) {
 
 writefile(D + '/etc/zmesh', "config zmesh 'global'\n\toption enabled '1'\n\toption role 'controller'\n\toption ssid 'ZTE-Legacy'\n\toption passphrase 'LegacySecret88'\n\toption encryption 'sae-mixed'\n");
 
-/* 1. FG-AC-16 legacy synthesis + zero passphrase leakage in get_ac_overview */
+/* 1. FG-AC-16 legacy synthesis + the key in get_ac_overview */
 let ov = m.get_ac_overview.call({});
 check(ov.ok === true && length(ov.uci_profiles) == 1 && ov.uci_profiles[0].ssid == 'ZTE-Legacy', 'FG-AC-16 legacy profile synthesized');
-check(ov.uci_profiles[0].has_passphrase === true && ov.uci_profiles[0].passphrase == null, 'zero plaintext passphrase leak in get_ac_overview');
+check(ov.uci_profiles[0].has_passphrase === true && ov.uci_profiles[0].passphrase == 'LegacySecret88', 'get_ac_overview gives the key, like get_config');
 
 /* 2. save_ac_profile + VLAN 20 L3 auto_subnet */
 let sp = m.save_ac_profile.call({ args: { payload: {

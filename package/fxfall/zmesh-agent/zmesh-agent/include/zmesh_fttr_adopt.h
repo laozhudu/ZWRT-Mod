@@ -6,10 +6,12 @@
  * Gate hierarchy before touching br-lan / dhcp / IP:
  *   L0 (Yield): Local node must NOT be active Mesh Controller or active FTTR Master.
  *   L1 (OMCI):  /var/run/zte-pond.sock STATUS -> olt_equipment_id starts with "ZWRT-FTTR"
- *               AND DATAPATH -> service_ready == true (implies O5)
- *               AND /sys/class/net/pon/carrier == '1'.
- *   L2 (Guard): auto_adopt_fttr != '0', user_disabled != '1', auto_adopt_state != 'disabled',
- *               and no active ISP PPPoE/VLAN WAN (pppoe-* or pon.* with carrier).
+ *               AND authentication_status is 1 or null (same rule as the zte-pond
+ *               AUTH_STATUS hotplug variable)
+ *               AND DATAPATH -> service_ready == true (implies O5).
+ *   L2 (Guard): auto_adopt_fttr != '0', user_disabled != '1', auto_adopt_state != 'disabled'
+ *               (read from /etc/config/zmesh, falling back to /etc/config/zte_mesh when
+ *               the option is absent), and no active ISP PPPoE/VLAN WAN.
  *   L3 (Wire):  Auxiliary AF_PACKET (0x893A + BPF) probe on `pon` (without bridging `pon`)
  *               receives upstream Controller 0x0008 (AP-Autoconfig Response) or
  *               0x000A (Renew) over the optical datapath.
@@ -17,6 +19,11 @@
  * Only after L0+L1+L2+L3 all pass does atomic network adoption execute with a
  * detached 45s setsid() dead-man rollback watchdog and /etc/zte-mesh-net-pending
  * confirmation gate (cleared once br-lan obtains DHCPv4 + Controller pinned).
+ *
+ * zmesh.global.fttr_cascade='1' lets a node that is itself an active FTTR
+ * Master still adopt upstream (daisy chain); br-lan STP is then forced on.
+ * SIGUSR1 (sent by /etc/hotplug.d/zte-pon/30-zmesh-agent) forces an
+ * immediate evaluation instead of waiting for the 3 s poll.
  */
 #ifndef ZMESH_FTTR_ADOPT_H
 #define ZMESH_FTTR_ADOPT_H
@@ -41,7 +48,8 @@ struct zmesh_fttr_l1_info {
 	bool is_zwrt_fttr;
 	bool service_ready;
 	bool pon_carrier;
-	bool auth_ok;
+	bool auth_ok;          /* authentication_status is 1 or null/absent */
+	int  auth_status;      /* -1 when null/absent */
 	char olt_vendor[24];
 	char olt_equipment_id[32];
 	char onu_sn[24];
@@ -60,8 +68,16 @@ struct zmesh_fttr_adopt_ctx {
 	uint64_t           last_eval_ms;
 	uint64_t           last_probe_tx_ms;
 	uint64_t           adopt_started_ms;
+	/* /etc/config/wireless at the last look while the default APs are held off */
+	uint64_t           hold_cfg_ino;
+	uint64_t           hold_cfg_mtime_ns;
 	uint32_t           probe_tx_cnt;
 	uint32_t           probe_rx_ctrl_cnt;
+	/* LAN of a unit that joined over a cable (zmesh_wired_lan_tick) */
+	uint64_t           wired_next_ms;
+	uint64_t           wired_retry_ms;
+	uint32_t           wired_backoff_s;
+	bool               wired_live;
 	char               bridge[16];
 	char               pon_ifname[16];
 	char               pond_sock_path[96];
@@ -117,9 +133,45 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 			   uint64_t now_ms,
 			   bool *need_reopen_l2);
 
+typedef enum {
+	ZMESH_WIRED_LAN_NONE  = 0,
+	ZMESH_WIRED_LAN_ADOPT = 1, /* wired-lan <bridge> adopt */
+	ZMESH_WIRED_LAN_CHECK = 2  /* wired-lan <bridge> check live|lost */
+} zmesh_wired_lan_act_t;
+
+/*
+ * A unit that joined over a cable instead of the fibre: once the controller
+ * has let it in and its Wi-Fi config is applied, /usr/libexec/zmesh/wired-lan
+ * switches the DHCP server off and makes the LAN a DHCP client; later it is
+ * started every minute to look after the lease. The script runs detached and
+ * does nothing where it does not fit. Returns what was started (nothing is
+ * really started in a sandbox or a dry run).
+ */
+zmesh_wired_lan_act_t zmesh_wired_lan_tick(struct zmesh_fttr_adopt_ctx *fc,
+					   const struct zmesh_agent_ctx *ag,
+					   uint64_t now_ms);
+
+/*
+ * Legacy driver only (NNP has no such parameter). Sync the optional
+ * npu_pon.l2br_gpon_untagged flag with /tmp/zte-pon-fttr.state once
+ * `pon` is bridged: Y only for fttr_ready + AUTH_STATUS=1 + ZWRT-FTTR*, N for
+ * any other recorded state. No state file or no bridged pon: unchanged.
+ * Returns 'Y', 'N' or 0 when nothing was decided.
+ */
+char zmesh_fttr_sync_l2br(const struct zmesh_fttr_adopt_ctx *fc);
+
 const char *zmesh_fttr_state_name(zmesh_fttr_state_t st);
+/* Strip in place every byte outside [A-Za-z0-9._:-] (OLT-provided strings) */
 void zmesh_fttr_sanitize_token(char *s);
+/* zmesh.global.fttr_cascade (zte_mesh fallback) == '1' */
 bool zmesh_fttr_cascade_enabled(const struct zmesh_fttr_adopt_ctx *fc);
+/*
+ * Explicit unbind of an adopted FTTR slave (shell, exposed for unit tests):
+ * restore /etc/zmesh-adopt-backup, take <pon> out of <bridge>, give the LAN
+ * its standalone static address and DHCP server back when it was an FTTR
+ * DHCP client (WAN auto restored) or one made by wired-lan, pon.main.fttr_slave as before the adoption,
+ * user_disabled='1', optional legacy flag off after nomaster. Reloads run in the background.
+ */
 bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 			      char *buf, size_t cap);
 bool zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc);

@@ -61,9 +61,6 @@ extern bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
 #define ZMESH_RENEW_TRIES_STD        3U   /* any other 1905 agent */
 #define ZMESH_RENEW_WAIT_MS          10000U
 #define ZMESH_RENEW_HEARD_MS         (ZMESH_TOPO_QUERY_INTERVAL_MS + 5000ULL)
-#define ZMESH_RENEW_2G               0x01U  /* as WSC RF Bands */
-#define ZMESH_RENEW_5G               0x02U
-#define ZMESH_RENEW_BANDS            (ZMESH_RENEW_2G | ZMESH_RENEW_5G)
 /* Client Association Control: a block ends by itself, so it is repeated */
 #define ZMESH_BLOCK_VALID_S          600U
 #define ZMESH_BLOCK_REFRESH_MS       240000U
@@ -71,6 +68,12 @@ extern bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
 #define ZMESH_BLOCK_AGAIN_MS         10000U /* while the client is still there */
 #define ZMESH_BLOCK_TRIES            3U
 #define ZMESH_NODE_BSS               16U
+#define ZMESH_RENEW_2G               0x01U  /* as WSC RF Bands */
+#define ZMESH_RENEW_5G               0x02U
+#define ZMESH_RENEW_BANDS            (ZMESH_RENEW_2G | ZMESH_RENEW_5G)
+/* node_wsc_rf bits besides ZMESH_RF_5G / ZMESH_RF_6G */
+#define WSC_RF_BASE(bit)  ((uint8_t)((bit) << 4))
+#define WSC_6G_GOT_5G     0x80U
 #define ZMESH_FT_MDID_ZTE            0x5254U
 #define ZMESH_FT_ZTE_RESEND_MS       30000ULL
 
@@ -112,6 +115,7 @@ struct zmesh_remote_sta {
 	int64_t                assoc_ms;     /* when it associated, 0 = not known */
 	uint64_t               block_ms;     /* last Client Association Control about it */
 	uint8_t                source_mask;
+	uint8_t                metric_caps;  /* latest STA_CAPS, display only */
 };
 
 struct zmesh_cmdu_reasm {
@@ -159,10 +163,12 @@ struct zmesh_node_rcfg {
 
 /* More about a node than struct zmesh_node_ir has */
 struct zmesh_node_ext {
+	char     fdb_port[16]; /* controller bridge port; node.backhaul_port is on the agent */
 	uint32_t caps;         /* ZMESH_EXT_CAP_* it announced */
 	uint32_t policy;       /* intent_policy() of the last INTENT_DELTA, 0 = none */
 	bool     radio_state;  /* sends RADIO_STATE: no other frame describes its radios */
 	bool     down;         /* age_nodes() has seen it offline */
+	bool     backhaul_stale; /* last path is for display until the first new report */
 	bool     block_wait;   /* no Ack yet for the last MAC list sent */
 	uint8_t  block_miss;   /* MAC lists in a row without an Ack */
 	uint16_t block_mid;    /* its last request */
@@ -208,6 +214,7 @@ struct zmeshd_state {
 	uint64_t                   last_beacon_ms;
 	uint64_t                   last_topo_query_ms;
 	uint64_t                   last_tick_ms;
+	uint64_t                   last_fdb_bh_ms;
 	uint64_t                   pair_until_ms;
 	uint16_t                   mid_seq;
 	struct zmesh_cmdu_reasm    reasm[ZMESH_REASM_SLOTS];
@@ -241,6 +248,13 @@ struct zmeshd_state {
 	bool                       zte_ft_used;
 	bool                       last_persisted_zte_ft;
 	uint64_t                   zte_ft_next_ms;
+	/*
+	 * What the node's last WSC M2 gave its high bands (parallel to
+	 * nodes[]): ZMESH_RF_5G / ZMESH_RF_6G bits = that band's own
+	 * credentials, WSC_RF_BASE(bit) = the 2.4G ones (one TLV for all its
+	 * radios), WSC_6G_GOT_5G = 6G got the 5G ones (6G rode with 5G).
+	 */
+	uint8_t                    node_wsc_rf[ZMESH_MAX_NODES];
 	struct zmesh_node_renew    node_renew[ZMESH_MAX_NODES]; /* parallel to nodes[] */
 	uint32_t                   profile_crc; /* names and keys node_renew[] is about */
 	uint32_t                   profile_crc_all; /* the same with what zte_acd adds */
@@ -261,6 +275,19 @@ struct zmeshd_state {
 	struct zmesh_intent_ir     intent;
 
 	/*
+	 * *_5g / *_5gh as configured (JSON, sync RPC); empty = follow.
+	 * split_band_resolve() fills the intent's split-band fields from them.
+	 */
+	struct {
+		char                   ssid_5g[33];
+		char                   passphrase_5g[65];
+		uint8_t                akm_mask_5g;
+		char                   ssid_5gh[33];
+		char                   passphrase_5gh[65];
+		uint8_t                akm_mask_5gh;
+	} band_cfg;
+
+	/*
 	 * Fronthaul handed to agents: per-band BSS list in M2 TLV order and
 	 * the primary BSS policy, read by OEM modules through the host API.
 	 * fh.band[] is rebuilt from intent + fh_cfg by fronthaul_rebuild().
@@ -273,10 +300,10 @@ struct zmeshd_state {
 		bool                   hidden;
 		uint8_t                acl_policy;
 		/*
-		 * zte_acd (default off): stock ZTE agents get the multi-BSS M2
-		 * with their own M1 Manufacturer, which starts their ACD
-		 * vendor queries, and answers to those. Off: neither, every
-		 * agent gets the single-TLV M2 and ACD queries are ignored.
+		 * zte_acd (default off): stock ZTE agents get a multi-BSS M2
+		 * (Guest, IoT) with their own M1 Manufacturer, which starts
+		 * their ACD vendor queries, and those get answers. Off: the
+		 * same single-TLV M2 as any agent, ACD queries are ignored.
 		 */
 		bool                   zte_acd;
 		bool                   easymesh_std;
@@ -390,6 +417,7 @@ struct zmeshd_state {
 #define json_get_str zmeshd_priv_json_get_str
 #define load_json_config zmeshd_priv_load_json_config
 #define mark_node_unbound zmeshd_priv_mark_node_unbound
+#define node_begin_backhaul_session zmeshd_priv_node_begin_backhaul_session
 #define node_block_by_1905 zmeshd_priv_node_block_by_1905
 #define node_block_client zmeshd_priv_node_block_client
 #define node_blocks_clients zmeshd_priv_node_blocks_clients
@@ -398,6 +426,10 @@ struct zmeshd_state {
 #define node_is_wsc_agent zmeshd_priv_node_is_wsc_agent
 #define node_is_zte_oem zmeshd_priv_node_is_zte_oem
 #define node_matches_radio_bssid zmeshd_priv_node_matches_radio_bssid
+#define node_needs_admit zmeshd_priv_node_needs_admit
+#define node_admit zmeshd_priv_node_admit
+#define split_band_resolve zmeshd_priv_split_band_resolve
+#define band_cred_ssid zmeshd_priv_band_cred_ssid
 #define node_may_get_profile zmeshd_priv_node_may_get_profile
 #define node_slot_remove zmeshd_priv_node_slot_remove
 #define nr_crc32_step zmeshd_priv_nr_crc32_step
@@ -451,8 +483,9 @@ ZMESHD_FUNC void dp_on_port_roam(const uint8_t sta_mac[6],
 			    uint32_t new_ifindex, const char *new_ifname,
 			    void *ctx);
 ZMESHD_FUNC bool dp_should_ignore_mac(const uint8_t mac[6], void *ctx);
-ZMESHD_FUNC const char * effective_radio_ssid(const struct zmeshd_state *st,
-					const struct zmesh_radio_ir *r);
+ZMESHD_FUNC const char *effective_radio_ssid(const struct zmeshd_state *st,
+					     const struct zmesh_node_ir *nd,
+					     const struct zmesh_radio_ir *r);
 ZMESHD_FUNC void ensure_parent_dir(const char *path);
 ZMESHD_FUNC int find_node_idx(const struct zmeshd_state *st, const uint8_t al_mac[6]);
 ZMESHD_FUNC int find_node_idx_by_host(const struct zmeshd_state *st, const char *host_str);
@@ -470,6 +503,8 @@ ZMESHD_FUNC bool host_get_node_cred(void *host_ctx,
 			       struct zmesh_node_cred *out);
 ZMESHD_FUNC bool host_is_node_unbound(void *host_ctx, const uint8_t al_mac[6]);
 ZMESHD_FUNC uint16_t host_next_mid(void *host_ctx);
+ZMESHD_FUNC void zmeshd_report_client(struct zmeshd_state *st, const uint8_t node_al[6],
+				 const struct zmesh_client_ir *cli, uint8_t metric_caps);
 ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 			       const struct zmesh_client_ir *cli);
 ZMESHD_FUNC int host_send_cmdu_frag(void *host_ctx, const uint8_t dst_mac[6],
@@ -485,12 +520,21 @@ ZMESHD_FUNC bool json_get_int(const char *json, const char *key, int *out);
 ZMESHD_FUNC bool json_get_str(const char *json, const char *key, char *out, size_t out_sz);
 ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path);
 ZMESHD_FUNC void mark_node_unbound(struct zmeshd_state *st, const uint8_t al_mac[6]);
+ZMESHD_FUNC void node_begin_backhaul_session(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC bool node_blocks_clients(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC bool node_has_11r(const struct zmeshd_state *st, const struct zmesh_node_ir *nd);
 ZMESHD_FUNC bool node_has_verified_radio_bssids(const struct zmesh_node_ir *nd);
 ZMESHD_FUNC bool node_is_zte_oem(const struct zmesh_node_ir *nd);
 ZMESHD_FUNC bool node_matches_radio_bssid(const struct zmesh_node_ir *nd,
 				     const uint8_t bssid[6]);
+ZMESHD_FUNC bool node_needs_admit(struct zmeshd_state *st, const struct zmesh_node_ir *nd);
+ZMESHD_FUNC bool node_block_by_1905(struct zmeshd_state *st, size_t idx);
+ZMESHD_FUNC const char *node_block_client(struct zmeshd_state *st, size_t idx, const char *req,
+				     bool block, bool *queued);
+ZMESHD_FUNC const char *node_admit(struct zmeshd_state *st, size_t idx);
+ZMESHD_FUNC void block_tick(struct zmeshd_state *st, uint64_t now_ms);
+ZMESHD_FUNC void split_band_resolve(struct zmeshd_state *st);
+ZMESHD_FUNC const char *band_cred_ssid(const struct zmesh_intent_ir *in, uint8_t bit);
 ZMESHD_FUNC bool node_may_get_profile(struct zmeshd_state *st, const struct zmesh_node_ir *nd);
 ZMESHD_FUNC void node_slot_remove(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC uint32_t nr_crc32_step(uint32_t crc, const void *data, size_t len);
@@ -577,13 +621,9 @@ ZMESHD_FUNC void zmeshd_reconcile_11k_neighbors(struct zmeshd_state *st,
 ZMESHD_FUNC void zmeshd_reconcile_ft_state(struct zmeshd_state *st, uint64_t now_ms);
 ZMESHD_FUNC void zmeshd_run_roam_arbitrator_tick(struct zmeshd_state *st, uint64_t now_ms);
 #ifndef ZMESH_NO_WSC
-ZMESHD_FUNC void block_tick(struct zmeshd_state *st, uint64_t now_ms);
 ZMESHD_FUNC void enrolled_load(struct zmeshd_state *st);
 ZMESHD_FUNC void enrolled_remove(struct zmeshd_state *st, const uint8_t mac[6]);
 ZMESHD_FUNC bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6]);
-ZMESHD_FUNC bool node_block_by_1905(struct zmeshd_state *st, size_t idx);
-ZMESHD_FUNC const char *node_block_client(struct zmeshd_state *st, size_t idx, const char *req,
-					 bool block, bool *queued);
 ZMESHD_FUNC bool node_is_wsc_agent(const struct zmesh_node_ir *nd);
 ZMESHD_FUNC void renew_profile_loaded(struct zmeshd_state *st);
 ZMESHD_FUNC void renew_tick(struct zmeshd_state *st, uint64_t now_ms);

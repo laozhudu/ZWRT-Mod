@@ -149,7 +149,12 @@ bool zmeshd_datapath_handle_fdb_learn(struct zmeshd_datapath *dp, struct zmeshd_
 				      const char *opt_ifname, uint16_t ndm_state,
 				      uint64_t now_ms);
 
-/* Resolve a MAC's current bridge port via /sys/class/net/<br>/brforward (zero fork) */
+/* A known node is excluded from STA learning. Read its port from the bridge itself. */
+bool zmeshd_datapath_lookup_bridge_port(const struct zmeshd_datapath *dp,
+					const struct zmeshd_net *net, const uint8_t mac[6],
+					uint32_t *ifindex_out, char *ifname_out, size_t ifname_cap);
+
+/* Roaming fast path: consult the STA cache before reading brforward. */
 bool zmeshd_datapath_lookup_fdb_port(struct zmeshd_datapath *dp, const struct zmeshd_net *net,
 				     const uint8_t mac[6], uint32_t *ifindex_out,
 				     char *ifname_out, size_t ifname_cap);

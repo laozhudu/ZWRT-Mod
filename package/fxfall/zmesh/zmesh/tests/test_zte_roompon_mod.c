@@ -259,11 +259,6 @@ static void t_gating(void)
 	CHECK(strstr(resp, "\"running\":false") && num("status") == 0);
 	call("{\"op\":\"list\"}");
 	CHECK(num("status") == 4);
-	/* a config that does not say enabled: off */
-	write_conf("{\"listen_device\":\"\",\"listen_port\":\"33103\"}");
-	pump(50);
-	call("{\"op\":\"status\"}");
-	CHECK(strstr(resp, "\"running\":false") != NULL);
 	/* on, but this unit is no FTTR master */
 	host.fttr_master = false;
 	write_conf(CONF(""));
@@ -280,6 +275,17 @@ static void t_gating(void)
 	pump(50);
 	call("{\"op\":\"status\"}");
 	CHECK(strstr(resp, "\"running\":true") && num("port") == PORT);
+	/* FTTR switched off and on while zmeshd runs (SIGHUP) */
+	host.fttr_master = false;
+	host.conf_gen++;
+	pump(50);
+	call("{\"op\":\"status\"}");
+	CHECK(strstr(resp, "\"running\":false") && strstr(resp, "\"listening\":false"));
+	host.fttr_master = true;
+	host.conf_gen++;
+	pump(50);
+	call("{\"op\":\"status\"}");
+	CHECK(strstr(resp, "\"running\":true") && strstr(resp, "\"listening\":true"));
 	call("{\"op\":\"nosuch\"}");
 	CHECK(num("status") == 3);
 	call("{\"nop\":1}");
@@ -1252,7 +1258,7 @@ static void t_tickets(void)
 		tk[i] = num("ticket");
 	}
 	CHECK(tk[15] > 0 && tk[16] == -1 && num("status") == 9);
-	/* reboot needs its confirm */
+	/* reboot needs its confirm, as the ubus method did */
 	call("{\"op\":\"reboot\",\"mac\":\"00:11:22:33:44:aa\"}");
 	CHECK(num("status") != 0 && num("ticket") == -1);
 	/* stopping answers the waiting calls */

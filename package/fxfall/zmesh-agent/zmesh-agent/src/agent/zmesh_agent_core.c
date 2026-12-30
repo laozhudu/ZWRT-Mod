@@ -249,6 +249,15 @@ zmesh_err_t zmesh_agent_refresh_telemetry(struct zmesh_agent_ctx *ag)
 		if (ops->collect_stas(ag->stas, ZMESH_MAX_AGENT_STAS, &scnt) == ZMESH_OK) {
 			ag->sta_count = scnt;
 			count_radio_stas(ag);
+		} else {
+			/* Keep the last standard metrics, but do not advertise old association capabilities. */
+			size_t i;
+
+			for (i = 0U; i < ag->sta_count && i < ZMESH_MAX_AGENT_STAS; ++i) {
+				ag->stas[i].wifi_gen = 0U;
+				ag->stas[i].rrm_capable = false;
+				ag->stas[i].btm_capable = false;
+			}
 		}
 	}
 	if (ops->probe_ports) {
@@ -339,11 +348,17 @@ static void sync_global_uci(const struct zmesh_agent_ctx *ag,
 		run_uci_argv("set", kv, NULL);
 	}
 	if (bm == 0U || (bm & 0x06U) != 0U) {
-		(void)snprintf(kv, sizeof(kv), "zmesh.global.ssid_5g=%s", intent->ssid);
+		(void)snprintf(kv, sizeof(kv), "zmesh.global.ssid_5g=%s",
+			       (intent->per_band_mask & ZMESH_RF_5G) ?
+			       intent->per_band[1].ssid : intent->ssid);
 		run_uci_argv("set", kv, NULL);
 	}
-	if ((bm & 0x04U) != 0U) {
-		(void)snprintf(kv, sizeof(kv), "zmesh.global.ssid_5gh=%s", intent->ssid);
+	if (((bm | intent->per_band_mask) & 0x04U) != 0U) {
+		(void)snprintf(kv, sizeof(kv), "zmesh.global.ssid_5gh=%s",
+			       (intent->per_band_mask & ZMESH_RF_6G) ?
+			       intent->per_band[2].ssid :
+			       (intent->per_band_mask & ZMESH_RF_5G) ?
+			       intent->per_band[1].ssid : intent->ssid);
 		run_uci_argv("set", kv, NULL);
 	}
 	run_uci_argv("set", "zmesh.global.onboard_state=configured", NULL);
@@ -760,6 +775,7 @@ static void apply_waiting_radio_cfg(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 
 	in = ag->current_intent;
 	in.band_mask = ZMESH_BAND_NONE;
+	in.per_band_mask = 0U;
 	rc = zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf));
 	if (rc == ZMESH_OK)
 		(void)zmesh_agent_confirm_2pc(ag, in.tx_id, NULL, 0U);
@@ -867,6 +883,55 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 }
 
 #ifndef ZMESH_NO_WSC
+#define ZMESH_AGENT_M2_MAX_TLVS 3U
+
+/*
+ * One intent from the WSC TLVs of one M2 (one per band, RF Bands in
+ * band_mask): the 2.4G / all-band TLV gives the base values, the others
+ * their band's per_band entry. Applied as a single change: one commit,
+ * one Wi-Fi reload, one 2PC transaction.
+ */
+static void fold_m2_intents(struct zmesh_intent_ir *out,
+			    const struct zmesh_intent_ir *in, size_t n)
+{
+	size_t k, base = 0U;
+	unsigned int idx;
+	uint8_t all = 0U;
+	bool any_all = false;
+
+	for (k = 0U; k < n; ++k) {
+		if (in[k].band_mask == 0U || (in[k].band_mask & ZMESH_RF_2G) != 0U) {
+			base = k;
+			break;
+		}
+	}
+	*out = in[base];
+	out->per_band_mask = 0U;
+	memset(out->per_band, 0, sizeof(out->per_band));
+	for (k = 0U; k < n; ++k) {
+		uint8_t b = in[k].band_mask;
+
+		if (b == 0U)
+			any_all = true;
+		all |= b;
+		if (k == base)
+			continue;
+		for (idx = 1U; idx <= 2U; ++idx) {
+			uint8_t bit = (uint8_t)(1U << idx);
+			struct zmesh_band_cred *c = &out->per_band[idx];
+
+			if ((b & bit) == 0U)
+				continue;
+			(void)snprintf(c->ssid, sizeof(c->ssid), "%s", in[k].ssid);
+			(void)snprintf(c->passphrase, sizeof(c->passphrase), "%s",
+				       in[k].passphrase);
+			c->akm_mask = in[k].akm_mask;
+			out->per_band_mask |= bit;
+		}
+	}
+	out->band_mask = any_all ? 0U : all;
+}
+
 /*
  * 802.11k/v/r of an M2: from the radio settings extension, else as they are
  * known here, else (agent restarted) as the config has them. A first M2 on a
@@ -1009,8 +1074,20 @@ static void record_applied_intent(struct zmesh_agent_ctx *ag,
 	}
 	for (b = 0U; b < 3U; ++b) {
 		if ((intent->band_mask & (uint8_t)(1U << b)) != 0U) {
-			ag->band_intents[b] = *intent;
-			ag->band_intents[b].band_mask = (uint8_t)(1U << b);
+			struct zmesh_intent_ir *bi = &ag->band_intents[b];
+
+			*bi = *intent;
+			if ((intent->per_band_mask & (uint8_t)(1U << b)) != 0U) {
+				const struct zmesh_band_cred *c = &intent->per_band[b];
+
+				(void)snprintf(bi->ssid, sizeof(bi->ssid), "%s", c->ssid);
+				(void)snprintf(bi->passphrase, sizeof(bi->passphrase), "%s",
+					       c->passphrase);
+				bi->akm_mask = c->akm_mask;
+			}
+			bi->per_band_mask = 0U;
+			memset(bi->per_band, 0, sizeof(bi->per_band));
+			bi->band_mask = (uint8_t)(1U << b);
 			ag->band_intent_valid[b] = true;
 		}
 	}
@@ -1043,6 +1120,40 @@ static zmesh_err_t apply_ext_band_intent(struct zmesh_agent_ctx *ag,
 	return zmesh_agent_apply_intent(ag, &band_intent, log_buf, log_sz);
 }
 
+/*
+ * The per-band entries of an INTENT_DELTA as per_band[], for a backend that
+ * writes all bands in one change. The 2.4G entry gives the base values.
+ */
+static void fold_ext_band_creds(struct zmesh_intent_ir *in)
+{
+	uint8_t i;
+
+	for (i = 0U; i < in->n_band_creds; ++i) {
+		const struct zmesh_intent_band_cred *bc = &in->band_creds[i];
+		uint8_t akm = bc->akm_mask ? bc->akm_mask : in->akm_mask;
+
+		if (bc->band_bit > 2U || !bc->ssid[0])
+			continue;
+		if (bc->band_bit == 0U) {
+			(void)snprintf(in->ssid, sizeof(in->ssid), "%s", bc->ssid);
+			(void)snprintf(in->passphrase, sizeof(in->passphrase), "%s",
+				       bc->passphrase);
+			in->akm_mask = akm;
+			continue;
+		}
+		_Static_assert(sizeof(in->per_band[0].ssid) == sizeof(bc->ssid) &&
+			       sizeof(in->per_band[0].passphrase) == sizeof(bc->passphrase),
+			       "band credential sizes");
+		memcpy(in->per_band[bc->band_bit].ssid, bc->ssid, sizeof(bc->ssid));
+		memcpy(in->per_band[bc->band_bit].passphrase, bc->passphrase,
+		       sizeof(bc->passphrase));
+		in->per_band[bc->band_bit].akm_mask = akm;
+		in->per_band_mask |= (uint8_t)(1U << bc->band_bit);
+	}
+	in->n_band_creds = 0U;
+	zmesh_wipe_secret(in->band_creds, sizeof(in->band_creds));
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
@@ -1054,7 +1165,8 @@ static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
 					   uint8_t *reply_buf, size_t reply_cap,
 					   size_t *reply_len)
 {
-	struct zmesh_intent_ir intent;
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	static struct zmesh_intent_ir intent;	/* too large for the stack */
 	struct zmesh_radio_cfg_set rcfg;
 	struct zmesh_cmdu_writer w;
 	struct zmesh_ext_2pc_msg ack;
@@ -1064,8 +1176,10 @@ static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
 	char log_buf[96];
 	zmesh_err_t arc;
 
-	if (zmesh_ext_parse_intent(p_int, int_len, &intent) != ZMESH_OK)
+	if (zmesh_ext_parse_intent(p_int, int_len, &intent) != ZMESH_OK) {
+		zmesh_wipe_secret(&intent, sizeof(intent));
 		return ZMESH_ERR_PARSE;
+	}
 
 	p_ft = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, &ft_len);
 	if (p_ft && zmesh_ext_parse_ft_config(p_ft, ft_len, &ftc) == ZMESH_OK) {
@@ -1085,6 +1199,8 @@ static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
 
 	log_buf[0] = '\0';
 	rcfg = ag->current_intent.radio_cfg;
+	if (ops && ops->per_band_creds)
+		fold_ext_band_creds(&intent);
 	if (intent.n_band_creds > 0U) {
 		uint8_t b;
 
@@ -1116,6 +1232,7 @@ static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
 		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
 			ag->tx_frames++;
 	}
+	zmesh_wipe_secret(&intent, sizeof(intent));
 	return ZMESH_OK;
 }
 
@@ -1298,7 +1415,10 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 			for (b = 0U; b < 3U; ++b) {
 				if (!ag->band_intent_valid[b])
 					continue;
-				has_per_band = true;
+				/* The last intent holds the names of this band too: one apply for all */
+				if (ag->current_intent.band_mask != 0U &&
+				    (ag->current_intent.band_mask & (uint8_t)(1U << b)) == 0U)
+					has_per_band = true;
 				if (ag->band_intents[b].roam_11r != ftc.enable ||
 				    ag->band_intents[b].mdid != ftc.mdid)
 					changed = true;
@@ -1747,35 +1867,51 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 
 #ifndef ZMESH_NO_WSC
 	if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC) {
+		static struct zmesh_intent_ir m2_in[ZMESH_AGENT_M2_MAX_TLVS];
 		const struct zmesh_agent_backend_ops *ops = active_ops(ag);
-		struct zmesh_intent_ir intent;
+		static struct zmesh_intent_ir intent;
 		char log_buf[128];
 		size_t ti, applied = 0U, found = 0U;
 		zmesh_err_t last_err = ZMESH_ERR_PARSE;
 		bool was_due = ag->config_due, retry = false;
 
+		/* All fronthaul TLVs first (one per band), then apply */
 		memset(&ag->wsc.rcfg, 0, sizeof(ag->wsc.rcfg));
 		memset(&ag->wsc.acl, 0, sizeof(ag->wsc.acl));
 		for (ti = 0U; ti < tlvs->count; ++ti) {
 			if (tlvs->items[ti].type != ZMESH_TLV_WSC)
 				continue;
 			found++;
+			if (applied >= ZMESH_AGENT_M2_MAX_TLVS)
+				continue;
 			rc = zmesh_wsc_parse_m2_tlv(&ag->wsc,
 						    tlvs->items[ti].val,
 						    tlvs->items[ti].len,
-						    &intent);
+						    &m2_in[applied]);
 			if (rc == ZMESH_ERR_UNSUPPORTED)
 				continue; /* Skip Multi-AP teardown / backhaul-only BSS */
 			if (rc != ZMESH_OK) {
 				last_err = rc;
 				continue;
 			}
-			if (applied == 0U) {
-				/* An authenticated M2 proves that the controller is still reached */
-				confirm_pending(ag);
-				if (!ag->configured && ops && ops->radio_cfg && ops->confirm_2pc)
-					(void)ops->confirm_2pc(0U, NULL, 0U); /* also from before a restart */
-			}
+			applied++;
+		}
+		if (found == 0U)
+			return ZMESH_ERR_PARSE;
+		if (applied == 0U)
+			return last_err;
+		/* An authenticated M2 proves that the controller is still reached */
+		confirm_pending(ag);
+		if (!ag->configured && ops && ops->radio_cfg && ops->confirm_2pc)
+			(void)ops->confirm_2pc(0U, NULL, 0U); /* also from before a restart */
+		/* One change for all bands if the backend can, else one per band */
+		if (applied > 1U && ops && ops->per_band_creds) {
+			fold_m2_intents(&intent, m2_in, applied);
+			m2_in[0] = intent;
+			applied = 1U;
+		}
+		for (ti = 0U; ti < applied; ++ti) {
+			intent = m2_in[ti];
 			m2_roam_policy(ag, ops, &intent);
 			intent.radio_cfg = ag->wsc.rcfg;
 			intent.acl = ag->wsc.acl;
@@ -1799,7 +1935,6 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				    rc != ZMESH_ERR_UNSUPPORTED)
 					retry = true;
 			}
-			applied++;
 		}
 		if (applied > 0U && ag->backhaul_capable) {
 			/* Every M2 carries them, unless there is nothing to use */
@@ -1812,10 +1947,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				ag->config_due_ms = now_ms;
 			ag->config_due = true;
 		}
-		if (found == 0U)
-			return ZMESH_ERR_PARSE;
-		if (applied == 0U)
-			return last_err;
+		zmesh_wipe_secret(m2_in, sizeof(m2_in));
+		zmesh_wipe_secret(&intent, sizeof(intent));
 		zmesh_wsc_session_clear(&ag->wsc);
 		return ZMESH_OK;
 	}
@@ -1864,41 +1997,16 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		 */
 		const struct zmesh_tlv_span *qm = zmesh_tlv_find(tlvs,
 								 ZMESH_TLV_STA_MAC_ADDR);
-		struct zmesh_cmdu_writer w;
-		size_t i;
+		const uint8_t *filter = (qm && qm->len >= 6U) ? qm->val : NULL;
 
 		if (!reply_buf || reply_cap == 0U)
 			return ZMESH_OK;
 		(void)zmesh_agent_refresh_telemetry(ag);
-		zmesh_cmdu_init(&w, reply_buf, reply_cap,
-				ZMESH_CMDU_ASSOC_STA_METRICS_R, hdr.mid,
-				ZMESH_1905_FLAG_LAST_FRAG);
-		for (i = 0U; i < ag->sta_count &&
-			     i < ZMESH_MAX_AGENT_STAS && !w.overflow; ++i) {
-			const struct zmesh_sta_metric_ir *s = &ag->stas[i];
-			uint8_t slm[26];
-
-			if (qm && qm->len >= 6U && !zmesh_mac_is_zero(qm->val) &&
-			    memcmp(qm->val, s->mac, 6U) != 0)
-				continue;
-			memset(slm, 0, sizeof(slm));
-			memcpy(slm, s->mac, 6U);
-			slm[6] = 1U;
-			memcpy(slm + 7U, s->bssid, 6U);
-			/* 50 ms measurement age (bytes 13..16, informational) */
-			slm[16] = 50U;
-			/* tx/rx rates as 4-byte BE32 at offsets 17 and 21 */
-			slm[19] = (uint8_t)((s->tx_mbps >> 8) & 0xFFU);
-			slm[20] = (uint8_t)(s->tx_mbps & 0xFFU);
-			slm[23] = (uint8_t)((s->rx_mbps >> 8) & 0xFFU);
-			slm[24] = (uint8_t)(s->rx_mbps & 0xFFU);
-			slm[25] = s->rcpi ? s->rcpi : 120U;
-			(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_ASSOC_STA_LINK_METRIC,
-						 slm, sizeof(slm));
-		}
-		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
+		rc = zmesh_1905_build_sta_metrics_resp(reply_buf, reply_cap, reply_len,
+						       hdr.mid, ag->stas, ag->sta_count, filter);
+		if (rc == ZMESH_OK)
 			ag->tx_frames++;
-		return ZMESH_OK;
+		return rc;
 	}
 
 	if (hdr.msg_type == ZMESH_CMDU_CLIENT_STEER_REQ) {

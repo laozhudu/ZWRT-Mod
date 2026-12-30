@@ -92,6 +92,10 @@ struct zmesh_btm_report_ev {
 #define ZMESH_BH_MODE_AUTO     1U	/* wireless while there is no wired path */
 #define ZMESH_BH_MODE_WIRELESS 2U
 
+/* Multi-AP BSS roles advertised in the radio configuration. */
+#define ZMESH_MAP_FRONTHAUL 0x20U
+#define ZMESH_MAP_BACKHAUL  0x40U
+
 struct zmesh_wsc_backhaul {
 	bool    present;
 	uint8_t mode;
@@ -287,6 +291,7 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
  * WSC TLV per entry of intents[0..n), all with RF Bands rf_bands: the
  * agent learns intents[i] as SSID index i of that band. Long streams go
  * out through a fragmenting sender; each WSC TLV is at most 768 bytes.
+ * Only index 0 is the primary. Guest and IoT remain fronthaul-only.
  * manufacturer: WSC Manufacturer of every M2, NULL or "" for "ZWRT".
  */
 zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
@@ -305,6 +310,18 @@ zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
 					  uint16_t mid,
 					  const struct zmesh_ext_caps_msg *opt_ext,
 					  uint8_t *buf, size_t cap, size_t *out_len);
+/*
+ * Fronthaul TLVs of the M2 answering an M1 with RF Bands peer_rf (0 = not
+ * sent): one band -> that band's SSID/key; several bands -> one TLV per
+ * distinct set of 2.4G / 5G / 6G credentials (bands with equal ones share
+ * it; at most two, 6G joins the 5G TLV when all three differ) if the agent
+ * advertised ZMESH_EXT_CAP_WSC_PER_BAND in peer_ext_caps, else one TLV for
+ * all of peer_rf (older agents apply one TLV to every radio). Returns the
+ * TLV count (1 or 2).
+ */
+size_t zmesh_wsc_m2_plan(const struct zmesh_intent_ir *intent, uint8_t peer_rf,
+			 uint32_t peer_ext_caps,
+			 struct zmesh_intent_ir out[2], uint8_t out_rf[2]);
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 				   const uint8_t *wsc_val, size_t wsc_len,
 				   struct zmesh_intent_ir *intent_out);

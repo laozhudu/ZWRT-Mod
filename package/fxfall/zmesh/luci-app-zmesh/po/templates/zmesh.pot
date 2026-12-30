@@ -14,6 +14,15 @@ msgstr ""
 msgid "Nodes"
 msgstr ""
 
+msgid "Optical overload"
+msgstr ""
+
+msgid "No light"
+msgstr ""
+
+msgid "No optical reading"
+msgstr ""
+
 msgid "Stock FTTR Slaves"
 msgstr ""
 
@@ -258,6 +267,9 @@ msgid "Please check the input field format"
 msgstr ""
 
 msgid "Steer to Selected Node"
+msgstr ""
+
+msgid "Client AP binding policy saved"
 msgstr ""
 
 msgid "Client AP binding removed"
@@ -609,6 +621,27 @@ msgid "Start as Controller & Pair (120s)"
 msgstr ""
 
 msgid "Join Controller as Agent (120s)"
+msgstr ""
+
+msgid "This device joined the Mesh over a network cable. Its DHCP server is off, and its LAN gets an address from the main router unless you had set one yourself. Unbinding restores the standalone router with its DHCP server and stops automatic joining until “Resume Automatic Join” is clicked on this device."
+msgstr ""
+
+msgid "This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption until, on this device, Mesh is switched from off to on in Quick Setup, Quick Setup is saved with Mesh on and “Agent Node” as the node role, or “Resume Automatic Join” is clicked. The WPS button does not lift it."
+msgstr ""
+
+msgid "Automatic joining is paused, because this device was unbound from the FTTR master or Mesh was switched off here. To allow it again, click “Resume Automatic Join”, switch Mesh from off to on in Quick Setup, or save Quick Setup with Mesh on and “Agent Node” as the node role."
+msgstr ""
+
+msgid "Resume Automatic Join"
+msgstr ""
+
+msgid "Allow the FTTR master to adopt this device again over fibre? Once adopted it becomes a bridged slave and its standalone router settings (192.168.1.1, DHCP) are replaced."
+msgstr ""
+
+msgid "Confirm Resume"
+msgstr ""
+
+msgid "Automatic join resumed; the device is adopted once the FTTR master is reachable over fibre and OLT authentication has passed."
 msgstr ""
 
 msgid "Unbind & Restore Standalone Router"
@@ -1451,9 +1484,6 @@ msgstr ""
 msgid "Advanced settings saved (Mesh is disabled; will take effect once enabled)"
 msgstr ""
 
-msgid "Roaming parameters, security gating, schedules, and MAC access control saved and synced"
-msgstr ""
-
 msgid "Save Settings"
 msgstr ""
 
@@ -1586,9 +1616,6 @@ msgstr ""
 msgid "802.11s Min Join RSSI"
 msgstr ""
 
-msgid "WOE Wireless Offload"
-msgstr ""
-
 msgid "New Device Pairing Window Gate"
 msgstr ""
 
@@ -1652,10 +1679,31 @@ msgstr ""
 msgid "Inspect recent pairing handshake events and nearby Mesh beacons for troubleshooting"
 msgstr ""
 
+msgid "Not supported by the Wi-Fi driver of this router"
+msgstr ""
+
+msgid "WED is configured when the module loads. Reboot to apply changes. A manual override disabling WED in /etc/modules.d is preserved."
+msgstr ""
+
+msgid "Changed, reboot to apply"
+msgstr ""
+
+msgid "Turned off by hand in /etc/modules.d"
+msgstr ""
+
+msgid "Allow FTTR Cascade"
+msgstr ""
+
+msgid "Off by default (strict 1:N star). When on, a unit whose own FTTR port is active may still join over its PON uplink and keeps its local mini-OLT (daisy chain)"
+msgstr ""
+
 msgid "Seamless Roaming Engine"
 msgstr ""
 
-msgid "Homogeneous white-box cluster (FT-SAE active)"
+msgid "Based on the primary Wi-Fi networks running on this device"
+msgstr ""
+
+msgid "No complete 802.11r runtime data is available"
 msgstr ""
 
 msgid "Disabled by user configuration"
@@ -1674,15 +1722,6 @@ msgid "Forced ON while heterogeneous node present"
 msgstr ""
 
 msgid "Auto-avoided for heterogeneous node"
-msgstr ""
-
-msgid "802.11r FT Active"
-msgstr ""
-
-msgid "802.11r Auto-Avoidance (11k/v Seamless)"
-msgstr ""
-
-msgid "802.11r Disabled"
 msgstr ""
 
 msgid "802.11k/v Active"
@@ -1707,9 +1746,6 @@ msgid "Source BSSID"
 msgstr ""
 
 msgid "Target BSSID"
-msgstr ""
-
-msgid "Signal"
 msgstr ""
 
 msgid "No recent roaming or BTM steering events recorded yet."
@@ -1763,7 +1799,13 @@ msgstr ""
 msgid "Runtime 802.11r: Active"
 msgstr ""
 
-msgid "Runtime 802.11r: 11k/v Safe Mode"
+msgid "Runtime 802.11r: Disabled"
+msgstr ""
+
+msgid "Runtime 802.11r: Partially active"
+msgstr ""
+
+msgid "Runtime 802.11r: Unknown"
 msgstr ""
 
 msgid "Active BTM Roam Arbitrator"
@@ -1787,61 +1829,43 @@ msgstr ""
 msgid "FTTR Optical Cascade (Daisy-Chain)"
 msgstr ""
 
+msgid "The downstream FTTR port is enabled. To use both optical links, enable FTTR Optical Cascade on this device in Quick Setup."
+msgstr ""
+
+msgid "This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller."
+msgstr ""
+
 msgid "Allow this FTTR node to join an upstream ZWRT FTTR Master while serving downstream sub-ONTs (enables bridge STP loop protection)"
 msgstr ""
 
-msgid "Wi-Fi Hardware WOE Offload (mt7915e)"
+msgid "Settings saved. Reboot to apply the WED module option."
 msgstr ""
 
-msgid "Enable mt7915e NPU zero-CPU Wi-Fi offload (changes take effect after reboot)"
+msgid "Not allowed to join yet · no Wi-Fi settings"
 msgstr ""
 
-msgid "NPU zero-CPU Wi-Fi offload (pending reboot to apply change)"
+msgid "Not Allowed to Join Yet"
 msgstr ""
 
-msgid "Settings saved. Reboot required for mt7915e WOE offload change to take effect."
+msgid "Allow it on the Network Topology page"
 msgstr ""
 
-msgid "Pin 6G"
+msgid "Node “%s” is connected but not allowed to join yet, so it gets no Wi-Fi settings."
 msgstr ""
 
-msgid "Prefer / Pin 6G"
+msgid "Allow to Join"
 msgstr ""
 
-msgid "Post-Association Roam Grace (ms)"
+msgid "Allow node “%s” to join? It gets the names and passwords of your Wi-Fi networks. Only allow a device that is yours."
 msgstr ""
 
-msgid "Post-BTM Accept Lock (ms)"
+msgid "Node allowed; it fetches the Wi-Fi settings within seconds"
 msgstr ""
 
-msgid "Weak-Signal Confirm Samples"
+msgid "High"
 msgstr ""
 
-msgid "Enable Post-Roam Cooldown"
-msgstr ""
-
-msgid "Lock steering for the cooldown seconds after an accepted roam (anti-ping-pong)"
-msgstr ""
-
-msgid "Post-Roam Cooldown (seconds)"
-msgstr ""
-
-msgid "Anti-Ping-Pong Protection"
-msgstr ""
-
-msgid "Block bouncing straight back to the previous node unless signal is <= -80 dBm"
-msgstr ""
-
-msgid "Anti-Ping-Pong Window (ms)"
-msgstr ""
-
-msgid "Anti-Ping-Pong Release RSSI (dBm)"
-msgstr ""
-
-msgid "BTM Reject Retry Backoff (ms)"
-msgstr ""
-
-msgid "Client AP binding policy saved"
+msgid "Low"
 msgstr ""
 
 msgid "Default (automatic)"
@@ -2016,6 +2040,48 @@ msgid "Wi-Fi 7 MLO networks on this unit do not use the list: a blocked client c
 msgstr ""
 
 msgid "These nodes do not enforce the list, a client it keeps out can still connect there:"
+msgstr ""
+
+msgid "Roaming parameters, security gating, schedules, and MAC access control saved and synced"
+msgstr ""
+
+msgid "Pin 6G"
+msgstr ""
+
+msgid "Prefer / Pin 6G"
+msgstr ""
+
+msgid "Post-Association Roam Grace (ms)"
+msgstr ""
+
+msgid "Post-BTM Accept Lock (ms)"
+msgstr ""
+
+msgid "Weak-Signal Confirm Samples"
+msgstr ""
+
+msgid "Enable Post-Roam Cooldown"
+msgstr ""
+
+msgid "Lock steering for the cooldown seconds after an accepted roam (anti-ping-pong)"
+msgstr ""
+
+msgid "Post-Roam Cooldown (seconds)"
+msgstr ""
+
+msgid "Anti-Ping-Pong Protection"
+msgstr ""
+
+msgid "Block bouncing straight back to the previous node unless signal is <= -80 dBm"
+msgstr ""
+
+msgid "Anti-Ping-Pong Window (ms)"
+msgstr ""
+
+msgid "Anti-Ping-Pong Release RSSI (dBm)"
+msgstr ""
+
+msgid "BTM Reject Retry Backoff (ms)"
 msgstr ""
 
 msgid "Wireless Networks (VLAN)"
@@ -2634,4 +2700,7 @@ msgid "local or PSE MAC (optional)"
 msgstr ""
 
 msgid "zmeshd daemon is offline; start Mesh service to compute live RRM channel plan."
+msgstr ""
+
+msgid "Operation failed. Please try again."
 msgstr ""

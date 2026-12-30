@@ -46,7 +46,7 @@ return view.extend({
 				enabled: (!prof || prof.enabled !== false) ? '1' : '0',
 				ssid: (prof && prof.ssid) ? String(prof.ssid) : '',
 				encryption: (prof && prof.encryption) ? String(prof.encryption) : 'sae-mixed',
-				passphrase: '',
+				passphrase: (prof && prof.passphrase) ? String(prof.passphrase) : '',
 				vlan_id: String((prof && prof.vlan_id != null) ? prof.vlan_id : 0),
 				band_2g: curBands.indexOf('2g') >= 0 ? '1' : '0',
 				band_5g: curBands.indexOf('5g') >= 0 ? '1' : '0',
@@ -198,11 +198,11 @@ return view.extend({
 							cancelBtn.disabled = false;
 							saveBtn.disabled = false;
 							saveBtn.classList.remove('spinning');
-							errEl.textContent = (err && err.message) ? err.message : String(err);
+							errEl.textContent = api.safeErrorText(err, _('Operation failed. Please try again.'));
 							errEl.style.display = '';
 						});
 					}).catch(function(err) {
-						errEl.textContent = (err && err.message) ? err.message : _('Please check invalid fields.');
+						errEl.textContent = api.safeErrorText(err, _('Please check invalid fields.'));
 						errEl.style.display = '';
 					});
 				})

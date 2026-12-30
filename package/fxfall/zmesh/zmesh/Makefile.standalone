@@ -9,7 +9,10 @@
 #   RoomPON (stock ZTE FTTR slaves) in the zte_oem module, needs json-c and zlib:
 #     make -f Makefile.standalone ZMESH_ZTE_ROOMPON=1 [JSONC_PREFIX=/opt/json-c] all
 
-CC                 ?= clang
+# GNU make supplies CC=cc even when the caller did not select a compiler.
+ifneq ($(filter default undefined,$(origin CC)),)
+  CC                := clang
+endif
 CFLAGS             := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude -Isrc/daemon
 SAN_FLAGS          := -fsanitize=address,undefined
 BUILD_DIR          ?= /tmp/zmesh-controller-build
@@ -167,12 +170,39 @@ test: bins plugins
 		-o $(BUILD_DIR)/tests/test_owrt_ubus_twin
 	$(BUILD_DIR)/tests/test_owrt_ubus_twin
 	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_MOD_BUILTIN \
+		-DZMESH_BUILTIN_MOD_OWRT_UBUS \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(DAEMON_SUPPORT_SRCS) \
+		tests/test_owrt_ubus_ft.c $(DL_LIBS) -o $(BUILD_DIR)/tests/test_owrt_ubus_ft
+	$(BUILD_DIR)/tests/test_owrt_ubus_ft
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_MOD_BUILTIN \
 		-DZMESH_BUILTIN_MOD_OWRT_UBUS -DZMESH_BUILTIN_MOD_AIMESH \
 		$(COMMON_SRCS) $(TRANS_SRCS) \
 		src/modules/proto_owrt_ubus.c src/modules/proto_aimesh.c \
 		tests/test_aimesh_twin.c -lpthread \
 		-o $(BUILD_DIR)/tests/test_aimesh_twin
 	$(BUILD_DIR)/tests/test_aimesh_twin
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -Isrc/modules/zte_roompon \
+		src/modules/zte_roompon/rp_proto.c tests/test_zte_roompon_proto.c -lz \
+		-o $(BUILD_DIR)/tests/test_zte_roompon_proto
+	$(BUILD_DIR)/tests/test_zte_roompon_proto
+ifeq ($(ZMESH_ZTE_ROOMPON),1)
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) $(RP_SRCS) tests/test_zte_roompon_mod.c \
+		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_mod
+	$(BUILD_DIR)/tests/test_zte_roompon_mod
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) \
+		$(filter-out %/roompon.c,$(RP_SRCS)) tests/test_zte_roompon_reap.c \
+		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_reap
+	$(BUILD_DIR)/tests/test_zte_roompon_reap
+	$(CC) $(CFLAGS) -shared -fPIC tests/zte_roompon_fail_bind.c $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/zte_roompon_fail_bind.so
+	@echo "mock slave run: tests/zte_roompon_mock_slave.py (see its header)"
+else
+	@echo "test_zte_roompon_mod skipped (ZMESH_ZTE_ROOMPON=0)"
+endif
+	$(CC) $(CFLAGS) $(SAN_FLAGS) \
+		$(COMMON_SRCS) tests/test_tpds_bands.c \
+		-o $(BUILD_DIR)/tests/test_tpds_bands
+	$(BUILD_DIR)/tests/test_tpds_bands
 	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
 		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
 		$(DAEMON_SUPPORT_SRCS) \
@@ -237,9 +267,21 @@ test: bins plugins
 	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
 		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
 		$(DAEMON_SUPPORT_SRCS) \
+		tests/test_band_rules.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_band_rules
+	$(BUILD_DIR)/tests/test_band_rules
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		$(DAEMON_SUPPORT_SRCS) \
 		tests/test_renew.c $(EXPORT_FLAG) $(DL_LIBS) \
 		-o $(BUILD_DIR)/tests/test_renew
 	$(BUILD_DIR)/tests/test_renew
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		$(DAEMON_SUPPORT_SRCS) \
+		tests/test_fdb_backhaul.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_fdb_backhaul
+	$(BUILD_DIR)/tests/test_fdb_backhaul
 	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
 		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
 		$(DAEMON_SUPPORT_SRCS) \
@@ -294,24 +336,6 @@ endif
 		-o $(BUILD_DIR)/tests/test_tpds_multifrag
 	$(BUILD_DIR)/tests/test_tpds_multifrag
 	sh tests/test_zmeshd_init.sh
-ifeq ($(ZMESH_ZTE_ROOMPON),1)
-	$(CC) $(CFLAGS) $(SAN_FLAGS) -Isrc/modules/zte_roompon \
-		src/modules/zte_roompon/rp_proto.c tests/test_zte_roompon_proto.c -lz \
-		-o $(BUILD_DIR)/tests/test_zte_roompon_proto
-	$(BUILD_DIR)/tests/test_zte_roompon_proto
-	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) $(RP_SRCS) tests/test_zte_roompon_mod.c \
-		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_mod
-	$(BUILD_DIR)/tests/test_zte_roompon_mod
-	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) \
-		$(filter-out %/roompon.c,$(RP_SRCS)) tests/test_zte_roompon_reap.c \
-		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_reap
-	$(BUILD_DIR)/tests/test_zte_roompon_reap
-	$(CC) $(CFLAGS) -shared -fPIC tests/zte_roompon_fail_bind.c $(DL_LIBS) \
-		-o $(BUILD_DIR)/tests/zte_roompon_fail_bind.so
-	@echo "mock slave run: tests/zte_roompon_mock_slave.py (see its header)"
-else
-	@echo "test_zte_roompon_* skipped (ZMESH_ZTE_ROOMPON=0)"
-endif
 
 
 cross-aarch64:

@@ -148,7 +148,7 @@ check "no tables: htmode stays" "$(opt "$W" radio1 htmode)" HE80
 check "no tables: no marker of it" "$(grep -c 'zmesh_.*_\(channel\|htmode\)' "$W" || true)" 2
 check "no tables: power is set" "$(opt "$W" radio1 txpower)" 10
 check "no tables: the other radio is set" "$(opt "$W" radio0 channel)" 1
-check "no tables: Wi-Fi name is set" "$(opt "$W" ap5 ssid)" Home
+check "no tables: Wi-Fi name is set" "$(opt "$W" ap5 ssid)" Home-5G
 check "no tables: waits" "$([ -e "$T/run/wait" ] && echo yes)" yes
 mv "$T/wiphy.all" "$T/wiphy.json"
 sync_ov band_5g_channel=36 band_5g_htmode=HE160 band_5g_txpower=10 band_2g_channel=1

@@ -95,12 +95,18 @@ uci.foreach('zmesh', 'wlan_profile', (s) => {
 	});
 });
 
+/*
+ * Only the simple settings, no wlan_profile section: this unit's Wi-Fi is up to
+ * sync-local-wifi and the nodes get the profile by WSC, not as an AC plan
+ */
+const flat = (length(profiles) == 0);
+
 /* FG-AC-16: Idempotent synthesis from legacy v1 global + bss if no wlan_profile exists */
 if (length(profiles) == 0) {
 	const ssid = trim('' + (g.ssid || ''));
 	const key = '' + (g.passphrase ?? g.key ?? '');
 	const enc = trim('' + (g.encryption || 'sae-mixed'));
-	const smart = as_bool(g.smart_connect, true);
+	const smart = as_bool(g.smart_connect, false);
 	const r11k = as_bool(g.roam_11k, true);
 	const r11v = as_bool(g.roam_11v, true);
 	const r11r = trim('' + (g.roam_11r ?? 'auto'));
@@ -368,11 +374,14 @@ let wids_passive_enable = true;
 let poe_max_resets = 3;
 
 uci.foreach('zmesh', 'ac_guard', (s) => {
-	if (s.acl_mode)
-		acl_mode = trim('' + s.acl_mode);
-	const ml = as_list(s.acl_macs ?? s.acl_mac);
-	if (length(ml))
-		acl_macs = ml;
+	/* The simple settings have their own MAC list (global) */
+	if (!flat) {
+		if (s.acl_mode)
+			acl_mode = trim('' + s.acl_mode);
+		const ml = as_list(s.acl_macs ?? s.acl_mac);
+		if (length(ml))
+			acl_macs = ml;
+	}
 	if (s.wids_passive_enable != null)
 		wids_passive_enable = as_bool(s.wids_passive_enable, true);
 	if (s.poe_watchdog_max_resets_24h != null)
@@ -381,6 +390,7 @@ uci.foreach('zmesh', 'ac_guard', (s) => {
 
 const compiled = {
 	schema_version: 3,
+	flat,
 	bridge,
 	mgmt_vlan,
 	base_mobility_domain: match(base_mdid, /^[0-9a-f]{4}$/) ? base_mdid : '5a4d',

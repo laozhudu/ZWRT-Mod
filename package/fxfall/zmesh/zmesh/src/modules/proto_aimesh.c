@@ -421,6 +421,28 @@ static void close_tcp_conn(struct aimesh_tcp_conn *c)
 	c->fd = -1;
 }
 
+#ifndef ZMESH_MOD_BUILTIN
+/* All IR contexts share this runtime until the module is unloaded. */
+__attribute__((destructor)) static void aimesh_release_runtime(void)
+{
+	size_t i;
+
+	if (!g_am)
+		return;
+	if (g_am->udp_disc_fd >= 0)
+		(void)close(g_am->udp_disc_fd);
+	if (g_am->udp_cm_fd >= 0)
+		(void)close(g_am->udp_cm_fd);
+	if (g_am->tcp_cm_lfd >= 0)
+		(void)close(g_am->tcp_cm_lfd);
+	for (i = 0U; i < AIMESH_MAX_TCP_CONNS; ++i)
+		close_tcp_conn(&g_am->conns[i]);
+	zmesh_wipe_secret(g_am, sizeof(*g_am));
+	free(g_am);
+	g_am = NULL;
+}
+#endif
+
 static struct aimesh_runtime *ensure_runtime(void)
 {
 	size_t i;
@@ -629,6 +651,13 @@ static void refresh_cfg_ver(struct aimesh_runtime *am,
 	zmesh_hash256_feed(&st, "|", 1U);
 	zmesh_hash256_feed(&st, host->passphrase, strlen(host->passphrase));
 	zmesh_hash256_feed(&st, &host->akm_mask, 1U);
+	if (zmesh_host_5g_differs(host)) {
+		zmesh_hash256_feed(&st, "|5|", 3U);
+		zmesh_hash256_feed(&st, host->ssid_5g, strlen(host->ssid_5g));
+		zmesh_hash256_feed(&st, "|", 1U);
+		zmesh_hash256_feed(&st, host->passphrase_5g, strlen(host->passphrase_5g));
+		zmesh_hash256_feed(&st, &host->akm_mask_5g, 1U);
+	}
 	zmesh_hash256_finish(&st, dig);
 
 	if (memcmp(am->last_intent_hash, dig, 32U) != 0) {
@@ -840,13 +869,20 @@ __attribute__((noinline)) static size_t build_wireless_cfg_json(const struct aim
 				      bool is_rpt,
 				      char *out, size_t out_cap)
 {
-	char essid[80], epsk[160];
+	char essid[80], epsk[160], essid5[80], epsk5[160];
 	const char *auth = akm_to_aimesh_auth(host->akm_mask, host->passphrase);
 	const char *crypto = (strcmp(auth, "open") == 0) ? "none" : "aes";
+	const char *s5, *k5, *auth5, *crypto5;
+	uint8_t a5;
 	int n;
 
+	zmesh_host_band_cred(host, 1U, &s5, &k5, &a5);
+	auth5 = akm_to_aimesh_auth(a5, k5);
+	crypto5 = (strcmp(auth5, "open") == 0) ? "none" : "aes";
 	zmesh_json_escape(essid, sizeof(essid), host->ssid[0] ? host->ssid : "ZMesh");
 	zmesh_json_escape(epsk, sizeof(epsk), host->passphrase);
+	zmesh_json_escape(essid5, sizeof(essid5), s5[0] ? s5 : "ZMesh");
+	zmesh_json_escape(epsk5, sizeof(epsk5), k5);
 	n = snprintf(out, out_cap,
 		     "{\"%s\":\"1\",\"cfg_ver\":\"%u\",\"cfg_all\":\"1\","
 		     "\"WIRELESS0\":{\"ssid\":\"%s\",\"wpa_psk\":\"%s\","
@@ -857,8 +893,9 @@ __attribute__((noinline)) static size_t build_wireless_cfg_json(const struct aim
 		     is_rpt ? "cfg_status" : "status",
 		     (unsigned)am->cfg_ver,
 		     essid, epsk, auth, crypto,
-		     essid, epsk, auth, crypto);
+		     essid5, epsk5, auth5, crypto5);
 	zmesh_wipe_secret(epsk, sizeof(epsk));
+	zmesh_wipe_secret(epsk5, sizeof(epsk5));
 	if (n <= 0 || (size_t)n >= out_cap)
 		return 0U;
 	return (size_t)n;
@@ -1313,10 +1350,15 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 				}
 				if (nd) {
 					uint8_t r;
-					for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r)
+					for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
+						const char *bs = "";
+
+						zmesh_host_band_cred(host, nd->radios[r].band,
+								     &bs, NULL, NULL);
 						(void)snprintf(nd->radios[r].ssid,
 							       sizeof(nd->radios[r].ssid),
-							       "%s", host->ssid);
+							       "%s", bs);
+					}
 				}
 				c->tx_len = pack_encrypted_cm_tlv(c->sk, CM_TLV_RSP_JOIN,
 								  resp_json, c->tx_buf, sizeof(c->tx_buf));
@@ -1689,10 +1731,15 @@ static zmesh_err_t aimesh_exec_action(const struct zmesh_mod_host_api *host,
 		rc = send_udp_req_ntf(am, target, jbuf);
 		zmesh_wipe_secret(jbuf, jcap);
 		if (rc == ZMESH_OK) {
-			for (r = 0U; r < target->radio_count && r < ZMESH_MAX_RADIOS; ++r)
+			for (r = 0U; r < target->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
+				const char *bs = "";
+
+				zmesh_host_band_cred(host, target->radios[r].band,
+						     &bs, NULL, NULL);
 				(void)snprintf(target->radios[r].ssid,
 					       sizeof(target->radios[r].ssid),
-					       "%s", host->ssid);
+					       "%s", bs);
+			}
 			(void)snprintf(target->tx_status, sizeof(target->tx_status), "synced");
 		}
 		return rc;

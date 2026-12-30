@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh-agent
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=3
+PKG_RELEASE:=31
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 PKG_CONFIG_DEPENDS:= \
@@ -121,10 +121,14 @@ define Build/Compile
 endef
 
 define Package/zmesh-agent/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/hotplug.d/button \
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/hotplug.d/zte-pon \
+		$(1)/etc/hotplug.d/button $(1)/usr/libexec/zmesh \
 		$(1)/usr/share/zmesh-agent $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmesh-agent $(1)/usr/sbin/zmesh-agent
+	$(INSTALL_BIN) ./files/adopt-wifi-hold.uc $(1)/usr/libexec/zmesh/adopt-wifi-hold
+	$(INSTALL_BIN) ./files/wired-lan.sh $(1)/usr/libexec/zmesh/wired-lan
 	$(INSTALL_BIN) ./files/zmesh-agent.init $(1)/etc/init.d/zmesh-agent
+	$(INSTALL_DATA) ./files/30-zmesh-agent $(1)/etc/hotplug.d/zte-pon/30-zmesh-agent
 	$(INSTALL_BIN) ./files/55-zmesh-agent-wps $(1)/etc/hotplug.d/button/55-zmesh-agent-wps
 	$(INSTALL_BIN) ./files/miwifi-install.sh $(1)/usr/share/zmesh-agent/miwifi-install.sh
 	echo /etc/zmesh/backhaul > $(1)/lib/upgrade/keep.d/zmesh-agent

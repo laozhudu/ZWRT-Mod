@@ -187,6 +187,10 @@ static void test_zmesh_ext_auto_upgrade_and_2pc(void)
 	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
 	zmesh_agent_set_psk(ag, psk, sizeof(psk) - 1U);
 	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+#ifndef ZMESH_NO_WSC
+	/* Without per_band_creds each WSC TLV is applied to its band on its own */
+	assert((zmesh_agent_local_ext_caps(ag) & ZMESH_EXT_CAP_WSC_PER_BAND) != 0U);
+#endif
 
 	/* Before any controller is known nobody may send commands */
 	{
@@ -988,13 +992,16 @@ static void test_waiting_radio_cfg(void)
 	assert(zmesh_agent_handle_cmdu(ag, ctrl, cmdu, clen, reply, sizeof(reply), &rlen) == ZMESH_OK);
 	assert(g_split_seen_cnt == 1U && !g_split_seen[0].radio_cfg.present);
 
+	ag->current_intent.per_band_mask = ZMESH_RF_5G;
 	/* Once, only the radios, and confirmed: the deadman would undo it */
 	g_rcfg_due = true;
 	zmesh_agent_tick(ag, 5000U);
 	zmesh_agent_tick(ag, 6000U);
-	assert(g_split_seen_cnt == 2U && g_split_seen[1].band_mask == ZMESH_BAND_NONE);
+	assert(g_split_seen_cnt == 2U && g_split_seen[1].band_mask == ZMESH_BAND_NONE &&
+	       g_split_seen[1].per_band_mask == 0U);
 	assert(g_split_seen[1].radio_cfg.r[0].channel == 40U && g_rcfg_confirmed == 8U);
-	assert(!ag->config_due && ag->current_intent.band_mask == 0U);
+	assert(!ag->config_due && ag->current_intent.band_mask == 0U &&
+	       ag->current_intent.per_band_mask == ZMESH_RF_5G);
 
 	/* Not written: a new M2 is asked for */
 	g_rcfg_due = true;

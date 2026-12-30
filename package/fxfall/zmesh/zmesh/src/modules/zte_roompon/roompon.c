@@ -5086,7 +5086,7 @@ static void load_config(json_object *sec)
 	for (i = 0; i < cfg.n_extra; i++)
 		free(cfg.extra[i].body);
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.enabled = uint_opt(sec, "enabled", 0);
+	cfg.enabled = uint_opt(sec, "enabled", 1);
 	cfg.require_fttr = uint_opt(sec, "require_fttr", 1);
 	snprintf(cfg.listen_device, sizeof(cfg.listen_device), "%s",
 		 copt(sec, "listen_device", "br-lan"));

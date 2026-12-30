@@ -134,6 +134,7 @@ static void set_run_dir(struct zmeshd_state *st)
  * entries, nothing that talks 1905 or touches Wi-Fi. Module timers run
  * from on_pollfds; on_tick is not called (no node table to work on).
  */
+ZMESH_NOINLINE
 static void run_mgmt_only(struct zmeshd_state *st, int lfd)
 {
 	fprintf(stderr, "zmeshd: management-only mode (Mesh off): no 1905, no Wi-Fi\n");
@@ -242,15 +243,57 @@ static void zmeshd_state_free(struct zmeshd_state *st)
 	zmeshd_local_hapd_close(&st->local_hapd);
 	zmeshd_datapath_close(&st->dp);
 	zmeshd_net_close(&st->net);
-#ifndef ZMESH_NO_WSC
 	zmesh_wsc_session_clear(&st->wsc_sess);
-#endif
 	zmesh_wipe_secret(st->default_pass, sizeof(st->default_pass));
 	zmesh_wipe_secret(st->creds, sizeof(st->creds));
 	zmesh_mgmt_destroy(st->mgmt);
 	st->mgmt = NULL;
 	zmeshd_ir_destroy(&st->ir);
 	free(st);
+}
+
+/*
+ * Only infer the local path to a directly attached node. A station cache
+ * entry may predate discovery: the roam listener ignores known node MACs.
+ * The node's own uplink label is used separately by VLAN validation.
+ */
+static void fdb_backhaul_tick(struct zmeshd_state *st, uint64_t now)
+{
+	size_t i;
+
+	if (st->role != ZMESH_ROLE_CONTROLLER || !st->net.l2_active ||
+	    (st->last_fdb_bh_ms && now - st->last_fdb_bh_ms < 2000ULL))
+		return;
+	st->last_fdb_bh_ms = now;
+	for (i = 0U; i < st->node_count; ++i) {
+		struct zmesh_node_ir *nd = &st->nodes[i];
+		struct zmesh_node_ext *ext = &st->node_ext[i];
+		char ifn[IFNAMSIZ];
+
+		if (!nd->online || nd->link_tier || nd->hops > 1U ||
+		    memcmp(nd->al_mac, st->net.local_mac, 6U) == 0 ||
+		    (nd->backhaul != ZMESH_LINK_WIRED && nd->backhaul != ZMESH_LINK_WIFI_4ADDR)) {
+			ext->fdb_port[0] = '\0';
+			continue;
+		}
+		if (!zmeshd_datapath_lookup_bridge_port(&st->dp, &st->net, nd->al_mac,
+							  NULL, ifn, sizeof(ifn)) || !ifn[0])
+			continue;
+		if (zmeshd_datapath_is_wds_if(ifn)) {
+			nd->backhaul = ZMESH_LINK_WIFI_4ADDR;
+		} else if (zmeshd_datapath_is_pure_local_ap_if(ifn) ||
+			   strncasecmp(ifn, "mesh", 4U) == 0 || strstr(ifn, "-mesh")) {
+			/* A positive move invalidates the old inference even if
+			 * this port cannot tell us the new backhaul type. */
+			if (zmeshd_datapath_is_wds_if(ext->fdb_port))
+				nd->backhaul = ZMESH_LINK_WIRED;
+			ext->fdb_port[0] = '\0';
+			continue;
+		} else {
+			nd->backhaul = ZMESH_LINK_WIRED;
+		}
+		(void)snprintf(ext->fdb_port, sizeof(ext->fdb_port), "%s", ifn);
+	}
 }
 
 #ifndef ZMESHD_NO_MAIN
@@ -339,6 +382,8 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* --ssid / --psk / --encryption may have changed what 5G and 6G follow */
+	split_band_resolve(st);
 	set_run_dir(st);
 
 	zmeshd_ir_register_builtins(&st->ir);
@@ -634,41 +679,7 @@ int main(int argc, char **argv)
 			block_tick(st, now);
 #endif
 			zmeshd_run_roam_arbitrator_tick(st, now);
-			if (st->role == ZMESH_ROLE_CONTROLLER && st->net.l2_active) {
-				static uint64_t last_fdb_bh_ms;
-				if (last_fdb_bh_ms == 0ULL || now - last_fdb_bh_ms >= 2000ULL) {
-					size_t ni;
-					last_fdb_bh_ms = now;
-					for (ni = 0U; ni < st->node_count; ++ni) {
-						struct zmesh_node_ir *nd = &st->nodes[ni];
-						uint32_t ifidx = 0U;
-						char ifn[IFNAMSIZ];
-						if (!nd->online || nd->link_tier != 0U || nd->hops > 1U)
-							continue;
-						if (memcmp(nd->al_mac, st->net.local_mac, 6U) == 0)
-							continue;
-						if (nd->backhaul != ZMESH_LINK_WIRED &&
-						    nd->backhaul != ZMESH_LINK_WIFI_4ADDR)
-							continue;
-						if (!zmeshd_datapath_lookup_fdb_port(&st->dp, &st->net,
-										     nd->al_mac, &ifidx,
-										     ifn, sizeof(ifn)) ||
-						    !ifn[0])
-							continue;
-						if (zmeshd_datapath_is_wds_if(ifn)) {
-							nd->backhaul = ZMESH_LINK_WIFI_4ADDR;
-							(void)snprintf(nd->backhaul_port,
-								       sizeof(nd->backhaul_port), "%s", ifn);
-						} else if (!zmeshd_datapath_is_pure_local_ap_if(ifn) &&
-							   strncasecmp(ifn, "mesh", 4U) != 0) {
-							if (nd->backhaul == ZMESH_LINK_WIFI_4ADDR)
-								nd->backhaul = ZMESH_LINK_WIRED;
-							(void)snprintf(nd->backhaul_port,
-								       sizeof(nd->backhaul_port), "%s", ifn);
-						}
-					}
-				}
-			}
+			fdb_backhaul_tick(st, now);
 			st->last_tick_ms = now;
 		}
 		if (st->net.l2_active && now - st->last_beacon_ms >= ZMESH_BEACON_INTERVAL_MS) {
@@ -699,6 +710,7 @@ static void zmeshd_no_main_keep_refs(void)
 {
 	(void)on_signal;
 	(void)age_nodes;
+	(void)fdb_backhaul_tick;
 	(void)open_ipc_socket;
 	(void)serve_client;
 	(void)print_usage;

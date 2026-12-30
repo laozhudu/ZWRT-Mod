@@ -81,6 +81,8 @@ struct zmesh_agent_backend_ops {
 	/* 11k, 11v, 11r and mdid as configured now; false: not configured yet */
 	bool (*load_roam)(struct zmesh_intent_ir *out);
 
+	/* apply_intent writes intent->per_band[] to the radios of that band */
+	bool per_band_creds;
 	/* apply_intent writes intent->radio_cfg, probe_radios reports live values */
 	bool radio_cfg;
 	/* apply_intent writes intent->acl */

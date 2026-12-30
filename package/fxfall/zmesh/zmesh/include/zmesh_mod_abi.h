@@ -12,6 +12,7 @@
 #define ZMESH_MOD_ABI_H
 
 #include <poll.h>
+#include <string.h>
 
 #include "zmesh_ir.h"
 
@@ -161,6 +162,12 @@ struct zmesh_mod_host_api {
 
 	char     bridge_if[32];
 	bool     is_agent_role;
+	/*
+	 * Split-band fronthaul as configured (#386): used only when split_band
+	 * is set and that band's ssid is not empty; an empty passphrase or a
+	 * zero akm_mask next to a set ssid means the 2.4G one. Read 5G through
+	 * zmesh_host_band_cred().
+	 */
 	bool     split_band;
 	char     ssid_5g[33];
 	char     passphrase_5g[65];
@@ -248,6 +255,18 @@ static inline void zmesh_host_band_cred(const struct zmesh_mod_host_api *host,
 		*passphrase = "";
 }
 
+/* True when 5G is pushed with other credentials than 2.4G. */
+static inline bool zmesh_host_5g_differs(const struct zmesh_mod_host_api *host)
+{
+	const char *s5, *k5;
+	uint8_t a5;
+
+	if (!host || !host->split_band || host->ssid_5g[0] == '\0')
+		return false;
+	zmesh_host_band_cred(host, 1U, &s5, &k5, &a5);
+	return strcmp(s5, host->ssid) != 0 || strcmp(k5, host->passphrase) != 0 ||
+	       a5 != host->akm_mask;
+}
 struct zmesh_wsc_session;
 
 struct zmesh_proto_ops {

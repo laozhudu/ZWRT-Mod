@@ -11,6 +11,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* glibc unloads an unreferenced DSO on dlclose. Other loaders may keep it. */
+#if defined(__GLIBC__) && !defined(ZMESH_STATIC_ONLY) && !defined(ZMESH_BUILTIN_MOD_AIMESH)
+#define TEST_AIMESH_UNLOAD
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/socket.h>
+#endif
+
 static void test_wsc_m1_m2_roundtrip(void)
 {
 	struct zmesh_wsc_session *enrollee = calloc(1U, sizeof(*enrollee));
@@ -62,6 +72,253 @@ static void test_wsc_m1_m2_roundtrip(void)
 	free(enrollee);
 	free(registrar);
 	printf("[PASS] WSC 2.0 M1-M2 DH-1536 + AES-128-CBC + Authenticator + Tamper Reject\n");
+}
+
+#ifndef ZMESH_NO_WSC
+/* RF Bands attribute (0x103C) of a WSC message, 0 when absent */
+static uint8_t wsc_rf_bands(const uint8_t *v, size_t len)
+{
+	size_t off = 0U;
+
+	while (off + 4U <= len) {
+		uint16_t t = (uint16_t)((v[off] << 8) | v[off + 1U]);
+		uint16_t l = (uint16_t)((v[off + 2U] << 8) | v[off + 3U]);
+
+		if (off + 4U + l > len)
+			break;
+		if (t == 0x103CU && l == 1U)
+			return v[off + 4U];
+		off += 4U + l;
+	}
+	return 0U;
+}
+
+static void perband_intent(struct zmesh_intent_ir *in)
+{
+	memset(in, 0, sizeof(*in));
+	snprintf(in->ssid, sizeof(in->ssid), "Home-2G");
+	snprintf(in->passphrase, sizeof(in->passphrase), "pass-2g-1234");
+	in->akm_mask = ZMESH_AKM_PSK2_SAE;
+	in->split_band = true;
+	snprintf(in->ssid_5g, sizeof(in->ssid_5g), "Home-5G");
+	snprintf(in->passphrase_5g, sizeof(in->passphrase_5g), "pass-5g-5678");
+	in->akm_mask_5g = ZMESH_AKM_SAE;
+}
+
+/*
+ * One M1 with RF Bands @peer_rf -> M2 planned for @caps; returns the WSC TLV
+ * count and checks every TLV decrypts for the enrollee.
+ */
+static size_t run_m2(const struct zmesh_intent_ir *in, uint8_t peer_rf, uint32_t caps,
+		     struct zmesh_intent_ir got[2], uint8_t got_rf[2])
+{
+	static uint8_t m1[1536], m2[1536];
+	struct zmesh_wsc_session *enr = calloc(1U, sizeof(*enr));
+	struct zmesh_wsc_session *reg = calloc(1U, sizeof(*reg));
+	uint8_t al[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 };
+	uint8_t ruid[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 };
+	struct zmesh_intent_ir plan[2];
+	uint8_t plan_rf[2];
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	const struct zmesh_tlv_span *wsc;
+	size_t m1_len = 0U, m2_len = 0U, n, i, k = 0U;
+
+	assert(enr && reg);
+	assert(zmesh_wsc_build_m1_cmdu(enr, al, ruid, 1U, NULL, m1, sizeof(m1), &m1_len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(m1, m1_len, &hdr, &tlvs) == ZMESH_OK);
+	wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, reg) == ZMESH_OK);
+	reg->peer_rf_bands = peer_rf;
+
+	n = zmesh_wsc_m2_plan(in, reg->peer_rf_bands, caps, plan, plan_rf);
+	assert(n == 1U || n == 2U);
+	assert(zmesh_wsc_build_m2_multi_cmdu(reg, ruid, plan, plan_rf, n, 2U, NULL,
+					     m2, sizeof(m2), &m2_len) == ZMESH_OK);
+	assert(m2_len <= 1500U);
+	assert(zmesh_cmdu_parse(m2, m2_len, &hdr, &tlvs) == ZMESH_OK);
+	for (i = 0U; i < tlvs.count; ++i) {
+		if (tlvs.items[i].type != ZMESH_TLV_WSC)
+			continue;
+		assert(k < n);
+		got_rf[k] = wsc_rf_bands(tlvs.items[i].val, tlvs.items[i].len);
+		assert(got_rf[k] == plan_rf[k]);
+		assert(zmesh_wsc_parse_m2_tlv(enr, tlvs.items[i].val, tlvs.items[i].len,
+					      &got[k]) == ZMESH_OK);
+		k++;
+	}
+	assert(k == n);
+	zmesh_wsc_session_clear(enr);
+	zmesh_wsc_session_clear(reg);
+	free(enr);
+	free(reg);
+	return n;
+}
+
+static void test_wsc_m2_per_band(void)
+{
+	struct zmesh_intent_ir in, got[2], flat;
+	uint8_t rf[2];
+
+	perband_intent(&in);
+
+	/* Per-radio M1 (stock ZTE agents): 2.4G radio -> 2.4G SSID/key */
+	assert(run_m2(&in, ZMESH_RF_2G, 0U, got, rf) == 1U);
+	assert(rf[0] == ZMESH_RF_2G && strcmp(got[0].ssid, "Home-2G") == 0);
+	assert(strcmp(got[0].passphrase, "pass-2g-1234") == 0);
+	assert(got[0].akm_mask == ZMESH_AKM_PSK2_SAE);
+
+	/* 5G radio -> 5G SSID/key/AKM */
+	assert(run_m2(&in, ZMESH_RF_5G, 0U, got, rf) == 1U);
+	assert(rf[0] == ZMESH_RF_5G && strcmp(got[0].ssid, "Home-5G") == 0);
+	assert(strcmp(got[0].passphrase, "pass-5g-5678") == 0);
+	assert(got[0].akm_mask == ZMESH_AKM_SAE);
+
+	/* 6G radio without own values -> 5G ones */
+	assert(run_m2(&in, ZMESH_RF_6G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-5G") == 0);
+
+	/* Multi-band M1 from an agent without the capability: legacy single TLV */
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G, ZMESH_EXT_CAP_WSC_M1M2, got, rf) == 1U);
+	assert(rf[0] == (ZMESH_RF_2G | ZMESH_RF_5G) && strcmp(got[0].ssid, "Home-2G") == 0);
+
+	/* Multi-band M1 with ZMESH_EXT_CAP_WSC_PER_BAND: one TLV per band, one frame */
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G,
+		      ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == ZMESH_RF_2G && strcmp(got[0].ssid, "Home-2G") == 0);
+	assert(rf[1] == ZMESH_RF_5G && strcmp(got[1].ssid, "Home-5G") == 0);
+	assert(strcmp(got[1].passphrase, "pass-5g-5678") == 0);
+
+	/* M1 without RF Bands: treated as 2.4G+5G */
+	assert(run_m2(&in, 0U, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(strcmp(got[1].ssid, "Home-5G") == 0);
+
+	/* 6G with its own SSID (*_5gh); empty key/AKM take the 2.4G ones */
+	snprintf(in.ssid_5gh, sizeof(in.ssid_5gh), "Home-6G");
+	assert(run_m2(&in, ZMESH_RF_6G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-6G") == 0 &&
+	       strcmp(got[0].passphrase, "pass-2g-1234") == 0 &&
+	       got[0].akm_mask == ZMESH_AKM_PSK2_SAE);
+	in.ssid_5gh[0] = '\0';
+
+	/* Open 5G with an empty 5G key: the 2.4G passphrase does not leak (#386) */
+	in.passphrase_5g[0] = '\0';
+	in.akm_mask_5g = ZMESH_AKM_OPEN;
+	assert(run_m2(&in, ZMESH_RF_5G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-5G") == 0 && got[0].passphrase[0] == '\0');
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(strcmp(got[0].passphrase, "pass-2g-1234") == 0 && got[1].passphrase[0] == '\0');
+	perband_intent(&in);
+
+	/* 5G values equal to the 2.4G ones: no per-band set */
+	snprintf(in.ssid_5g, sizeof(in.ssid_5g), "Home-2G");
+	in.passphrase_5g[0] = '\0';
+	in.akm_mask_5g = 0U;
+	assert(zmesh_intent_band_mask(&in) == 0U);
+	perband_intent(&in);
+
+	/* Dual-band unification (no per-band values): today's single SSID everywhere */
+	in.split_band = false;
+	assert(run_m2(&in, ZMESH_RF_5G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-2G") == 0 && strcmp(got[0].passphrase, "pass-2g-1234") == 0);
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-2G") == 0);
+
+	/* 6G with its own values (UCI ssid_5gh) */
+	perband_intent(&in);
+	snprintf(in.ssid_5gh, sizeof(in.ssid_5gh), "Home-6G");
+	snprintf(in.passphrase_5gh, sizeof(in.passphrase_5gh), "pass-6g-9012");
+	in.akm_mask_5gh = ZMESH_AKM_SAE;
+	/* 5G+6G M1 (no 2.4G radio): a TLV each */
+	assert(run_m2(&in, ZMESH_RF_5G | ZMESH_RF_6G, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == ZMESH_RF_5G && strcmp(got[0].ssid, "Home-5G") == 0);
+	assert(rf[1] == ZMESH_RF_6G && strcmp(got[1].ssid, "Home-6G") == 0);
+	assert(strcmp(got[1].passphrase, "pass-6g-9012") == 0);
+	/* 6G-only M1 */
+	assert(run_m2(&in, ZMESH_RF_6G, 0U, got, rf) == 1U && strcmp(got[0].ssid, "Home-6G") == 0);
+	/* All three differ: two TLVs fit a frame, 6G rides with 5G */
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+		      ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == ZMESH_RF_2G && strcmp(got[0].ssid, "Home-2G") == 0);
+	assert(rf[1] == (ZMESH_RF_5G | ZMESH_RF_6G) && strcmp(got[1].ssid, "Home-5G") == 0);
+	/* Older agent: still the single TLV with the 2.4G values */
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-2G") == 0);
+	/* 6G equal to 5G shares the 5G TLV */
+	perband_intent(&in);
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+		      ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == ZMESH_RF_2G && rf[1] == (ZMESH_RF_5G | ZMESH_RF_6G));
+	assert(strcmp(got[1].ssid, "Home-5G") == 0);
+	/* Only 6G own: 2.4G and 5G share a TLV, 6G gets its own */
+	memcpy(in.ssid_5gh, in.ssid_5g, sizeof(in.ssid_5gh));
+	memcpy(in.passphrase_5gh, in.passphrase_5g, sizeof(in.passphrase_5gh));
+	in.akm_mask_5gh = in.akm_mask_5g;
+	in.ssid_5g[0] = '\0';
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+		      ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == (ZMESH_RF_2G | ZMESH_RF_5G) && strcmp(got[0].ssid, "Home-2G") == 0);
+	assert(rf[1] == ZMESH_RF_6G && strcmp(got[1].ssid, "Home-5G") == 0);
+
+	/* zmesh_intent_for_band */
+	perband_intent(&in);
+	zmesh_intent_for_band(&in, ZMESH_RF_2G | ZMESH_RF_5G, &flat);
+	assert(strcmp(flat.ssid, "Home-2G") == 0 && !flat.split_band &&
+	       flat.ssid_5g[0] == '\0' && flat.passphrase_5g[0] == '\0');
+	zmesh_intent_for_band(&in, ZMESH_RF_5G | ZMESH_RF_6G, &flat);
+	assert(strcmp(flat.ssid, "Home-5G") == 0 && flat.akm_mask == ZMESH_AKM_SAE);
+
+	printf("[PASS] WSC M2 per band: 2.4G/5G/6G radios, multi-band gated on caps, unified\n");
+}
+#endif
+
+static void test_ext_intent_per_band(void)
+{
+	static uint8_t buf[1536];
+	struct zmesh_cmdu_writer w;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	struct zmesh_intent_ir in, out;
+	const uint8_t *p;
+	size_t len = 0U, plen = 0U;
+
+	memset(&in, 0, sizeof(in));
+	in.tx_id = 7U;
+	snprintf(in.ssid, sizeof(in.ssid), "Home-2G");
+	snprintf(in.passphrase, sizeof(in.passphrase), "pass-2g-1234");
+	in.akm_mask = ZMESH_AKM_PSK2_SAE;
+	in.split_band = true;
+	snprintf(in.ssid_5g, sizeof(in.ssid_5g), "Home-5G");
+	snprintf(in.passphrase_5g, sizeof(in.passphrase_5g), "pass-5g-5678");
+	in.akm_mask_5g = ZMESH_AKM_SAE;
+
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 1U, ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_intent(&w, &in, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(buf, len, &hdr, &tlvs) == ZMESH_OK);
+	p = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_INTENT_DELTA, NULL, &plen);
+	assert(p != NULL);
+	assert(zmesh_ext_parse_intent(p, plen, &out) == ZMESH_OK);
+	assert(strcmp(out.ssid, "Home-2G") == 0 && out.n_band_creds == 2U);
+	assert(out.band_creds[1].band_bit == 1U);
+	assert(strcmp(out.band_creds[1].ssid, "Home-5G") == 0);
+	assert(strcmp(out.band_creds[1].passphrase, "pass-5g-5678") == 0);
+	assert(out.band_creds[1].akm_mask == ZMESH_AKM_SAE);
+
+	/* An older reader sees the body up to psk only: same 2.4G result */
+	assert(zmesh_ext_parse_intent(p, 8U + 1U + 7U + 1U + 12U, &out) == ZMESH_OK);
+	assert(strcmp(out.ssid, "Home-2G") == 0 && out.n_band_creds == 0U);
+
+	/* Unified: no tail at all */
+	in.split_band = false;
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 2U, ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_intent(&w, &in, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(buf, len, &hdr, &tlvs) == ZMESH_OK);
+	p = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_INTENT_DELTA, NULL, &plen);
+	assert(p != NULL && plen == 8U + 1U + 7U + 1U + 12U);
+	assert(zmesh_ext_parse_intent(p, plen, &out) == ZMESH_OK && out.n_band_creds == 0U);
+	printf("[PASS] ZMesh-Ext intent per-band tail round trip, old readers unaffected\n");
 }
 
 static void test_zmesh_ext_hmac_and_udp(void)
@@ -1203,6 +1460,34 @@ static void test_xxeasymesh_and_ext_compat(void)
 	printf("[PASS] Split-band EXT wire, xxeasymesh M2 hook, and legacy/v2 zmesh_ext compat\n");
 }
 
+#ifdef TEST_AIMESH_UNLOAD
+static void test_aimesh_unload(const char *mod_dir)
+{
+	struct zmeshd_ir_ctx ctx;
+	void (*attach)(int, int);
+	void *second;
+	char path[PATH_MAX];
+	int pair[2], n;
+
+	n = snprintf(path, sizeof(path), "%s/mod_aimesh.so", mod_dir);
+	assert(n > 0 && (size_t)n < sizeof(path));
+	zmeshd_ir_init(&ctx);
+	assert(zmeshd_ir_load_plugin_file(&ctx, path) == ZMESH_OK);
+	attach = dlsym(ctx.modules[0].dl_handle, "zmesh_aimesh_attach_test_sockets");
+	assert(attach);
+	second = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	assert(second);
+	assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
+	attach(pair[0], pair[1]);
+	zmeshd_ir_destroy(&ctx);
+	assert(fcntl(pair[0], F_GETFD) >= 0 && fcntl(pair[1], F_GETFD) >= 0);
+	assert(dlclose(second) == 0);
+	assert(fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+	assert(fcntl(pair[1], F_GETFD) == -1 && errno == EBADF);
+	printf("[PASS] AiMesh sockets released only on final module unload\n");
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	const char *mod_dir = (argc > 1) ? argv[1] : "/tmp/zmesh-controller-build/modules";
@@ -1211,9 +1496,16 @@ int main(int argc, char **argv)
 	test_zte_dev_iden_ext_layout();
 	test_stage_z2_foundation();
 	test_wsc_m1_m2_roundtrip();
+#ifndef ZMESH_NO_WSC
+	test_wsc_m2_per_band();
+#endif
+	test_ext_intent_per_band();
 	test_zmesh_ext_hmac_and_udp();
 	test_stateful_dispatch_and_1905_tlvs();
 	test_translator_routing(mod_dir, prof_dir);
+#ifdef TEST_AIMESH_UNLOAD
+	test_aimesh_unload(mod_dir);
+#endif
 	test_xxeasymesh_and_ext_compat();
 #ifdef ZMESH_BUILTIN_MOD_TPLINK_TPDS
 	test_tplink_cap_announce_not_adopted();

@@ -207,6 +207,10 @@ struct zmesh_sta_metric_ir {
 	uint16_t tx_mbps;
 	uint16_t rx_mbps;
 	uint32_t online_sec;
+	/* Live hostapd association, for display only. Zero means unreported. */
+	uint8_t  wifi_gen;
+	bool     rrm_capable;
+	bool     btm_capable;
 };
 
 struct zmesh_node_ir {
@@ -224,6 +228,18 @@ struct zmesh_node_ir {
 	uint64_t              last_seen_ms;
 	uint8_t               radio_count;
 	struct zmesh_radio_ir radios[ZMESH_MAX_RADIOS];
+};
+
+/* WSC RF Bands bits, also used as per-band credential selectors */
+#define ZMESH_RF_2G             0x01U
+#define ZMESH_RF_5G             0x02U
+#define ZMESH_RF_6G             0x04U
+
+/* Fronthaul credentials of one band */
+struct zmesh_band_cred {
+	char     ssid[33];
+	char     passphrase[65];
+	uint8_t  akm_mask;
 };
 
 /* Fields present in struct zmesh_radio_cfg_ir */
@@ -303,6 +319,13 @@ struct zmesh_intent_ir {
 	bool     roam_11r;
 	uint16_t mdid;
 	uint8_t  band_mask;   /* 0=all bands, bit0=2.4G, bit1=5G, bit2=6G */
+	/*
+	 * Per-band fronthaul (dual-band unification off on the controller):
+	 * radios of a band whose ZMESH_RF_* bit is set here take per_band[1]
+	 * (5G) or per_band[2] (6G) instead of ssid/passphrase/akm_mask.
+	 */
+	uint8_t                per_band_mask;
+	struct zmesh_band_cred per_band[3];
 	struct zmesh_radio_cfg_set radio_cfg; /* from the M2 */
 	struct zmesh_wsc_acl acl; /* the same */
 	/* v2.0 / v3.0 multi-BSS & VLAN extension fields */
