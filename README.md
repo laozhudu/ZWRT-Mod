@@ -113,8 +113,8 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 - **零配置入网**（事件驱动）：由上游 `zmesh-agent` 的 FTTR 纳管状态机完成：`zte-pond` 收到 ZWRT 主光猫身份后由热插拔通知 `zmesh-agent`，把 `pon` 加入 `br-lan`、开无标签 GPON 硬件转发、关本机 DHCP，并加入 Mesh 同步 Wi-Fi。
 - **从光猫纳管加固**（我们在 zmesh-agent 上的附加改动）：只在 OLT 认证通过（`AUTH_STATUS=1`）后自动入网；OLT 下发的字符串过滤后再用；级联时强制 `br-lan` 开 STP。
 - **解绑**：LuCI 或 `zmesh-agent --fttr-unbind` 恢复纳管前的配置、把 `pon` 移出 `br-lan`、恢复独立路由地址和 DHCP，Wi-Fi 改用默认名称（加密和密钥不变），并停止自动重新纳管（`user_disabled=1`）。
-- **关闭和恢复自动接入**：解绑，或在从光猫的 LuCI 快速设置里关闭 Mesh，都会停止自动入网，重启后也一样。恢复的办法只有两个，都在从光猫的 LuCI 里：在快速设置里启用 Mesh 并保存（Mesh 本来就开着时，节点角色要选“子节点 (Agent)”），或在总览页点“恢复自动接入”。WPS 键和 LuCI 配对按钮都不行。恢复后仍要满足 `zmesh-agent` 的其他条件（OLT 认证通过、本机不是已配置密码的 Mesh 控制器等）才会入网。
-- **级联中继**默认关（`fttr_cascade=0`，1:N 星型），可在 LuCI 快速设置里打开。旧版（zte-meshd）上测过三台两跳，换成 zmesh 后没有测过。
+- **关闭和恢复自动接入**。明确由 FTTR 纳管的从光猫，在 Mesh 总览页可解绑或恢复自动接入。解绑后的暂停状态重启也会保留。未标记为 FTTR 纳管的节点，仍可在快速设置里选择子节点并启用 Mesh。WPS 和配对按钮不能代替恢复自动接入。恢复后仍要满足 OLT 认证等条件。
+- **级联中继**默认关（`fttr_cascade=0`，1:N 星型）。要用从光猫的下行光口再带一台从光猫，在中间节点的快速设置里打开级联。已标记为 FTTR 纳管的节点在这里仅保存级联开关，保留角色和绑定设置。总览显示 `zmesh-agent` 运行只说明本机进程在工作。两跳测试在旧版 zte-meshd 做过，当前 zmesh 的三级链路仍待验证。
 - **原厂中兴从光猫**：RoomPON 主端在 `zmeshd` 的 `zte_oem` 模块里（设置在 `zmesh.roompon`，Mesh 关闭时 `zmeshd` 只为它运行；页面在「Mesh 网络 → 原厂从光猫」），原厂从光猫可在 ZWRT 主光猫下注册，主光猫可查看状态、客户端和无线信息，也有重启 / 升级它的功能。旧的 `zte-roompon` 和 `luci-app-zte-roompon` 两个包已删除，设置在升级时自动迁移。
   - 远程重启后，页面显示从光猫正在重启，直到它重新注册。
   - 性能数据查询（事件 44）默认不可用：要在 `zmesh.roompon` 的 `master_cap` 列表里写全默认事件再加上 44，然后让从光猫重新注册。没有设置时页面会直接说明，不再等到超时。
