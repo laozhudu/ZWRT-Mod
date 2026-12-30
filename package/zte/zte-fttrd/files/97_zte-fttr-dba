@@ -5,6 +5,17 @@
 # nothing: clear them once.
 
 [ -n "$(uci -q get zte_fttr.global)" ] || exit 0
+
+# G7615V2 (1.244G native receiver): only tested with the static map, which
+# dba_mode 'auto' takes there. A kept 'hw' came from an old default: change it
+# once; 'hw' set after that stays.
+if [ "$(uci -q get zte_fttr.global.dba_native_auto)" != "1" ] &&
+   [ -n "$(find /sys/firmware/devicetree/base/ -name 'zte,pon-serdes-profile-v2' 2>/dev/null)" ]; then
+	[ "$(uci -q get zte_fttr.global.dba_mode)" = "hw" ] && uci -q set zte_fttr.global.dba_mode='auto'
+	uci -q set zte_fttr.global.dba_native_auto='1'
+	uci -q commit zte_fttr
+fi
+
 [ "$(uci -q get zte_fttr.global.dba_migrated)" = "1" ] && exit 0
 
 g="$(uci -q get zte_fttr.global.guaranteed_mbps)"

@@ -105,6 +105,9 @@ static struct {
 } slave;
 
 static struct zx201_omci_frame rxq[64];
+static int sim_tx_errno;
+static bool sim_tx_short;
+static double sim_burst_dbm;
 static unsigned int rxn;
 
 static void put_le32_bytes(uint32_t *dst_le, uint32_t val)
@@ -415,7 +418,15 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags)
 	(void)fd;
 	(void)flags;
 	assert(n == sizeof(f));
+	if (sim_tx_errno) {
+		errno = sim_tx_errno;
+		return -1;
+	}
+	if (sim_tx_short)
+		return (ssize_t)n - 1;
 	memcpy(&f, buf, n);
+	if (ntohs(f.me_class_be) == 268U || ntohs(f.me_class_be) == 281U)
+		assert(ntohs(f.me_inst_be) != 0x0fffU);
 	if (!slave.here || slave.st != 5U || ntohs(f.gem_be) != slave.id)
 		return (ssize_t)n;
 
@@ -435,6 +446,7 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags)
 			       sizeof(FTTR_CT_FTTR_LOID) - 1U);
 		}
 	} else if ((f.msg_type & 0x1fU) == 9U && ntohs(f.me_class_be) == 2U) {
+		f.content[1] = 0x80U;
 		f.content[3] = slave.sync;
 	}
 	f.msg_type = (uint8_t)(0x20U | (f.msg_type & 0x1fU));
@@ -483,7 +495,7 @@ void fttr_schedule_relight(struct fttr_ctx *c, int delay_ms)
 double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *c)
 {
 	(void)c;
-	return -18.5;
+	return sim_burst_dbm;
 }
 
 void zx201_parse_gpon_sn(const char *sn_str, uint8_t raw[8])
@@ -507,8 +519,24 @@ void zx201_olt_open_service(struct fttr_ctx *c, struct fttr_onu *o)
 	assert(!"zx201_olt_open_service must never be invoked on ZX279132 FPGA!");
 }
 
+void zx201_olt_config_alloc(struct fttr_ctx *c, struct fttr_onu *o)
+{
+	(void)c;
+	(void)o;
+	assert(!"ZX279201 Alloc-ID programming on ZX279132 FPGA!");
+}
+
+void fttr_omci_diag_done(struct fttr_ctx *c, int rc)
+{
+	assert(!c->diag.busy);
+	(void)rc;
+}
+
 static void reset_sim_hw(void)
 {
+	sim_tx_errno = 0;
+	sim_tx_short = false;
+	sim_burst_dbm = -18.5;
 	memset(&ctx, 0, sizeof(ctx));
 	memset(regs, 0, sizeof(regs));
 	memset(urx_tcont, 0, sizeof(urx_tcont));
@@ -765,11 +793,36 @@ static void test_ranging_loid_omci_stats_and_hwdba(void)
 	assert(fpga132_dba_manual_static(&ctx) == 0);
 	assert(!ctx.dba_hw && ctx.dba_active);
 
+	/* Local send errors must not look like a silent ONU. */
+	struct fttr_onu *o = &ctx.onus[0];
+	uint8_t unanswered = o->sync_unanswered;
+
+	assert(o->omci_mcgem == FTTR_MCGEM_UNKNOWN);
+	assert(o->olt_rx_valid && o->olt_rx_dbm == -18.5);
+	o->telemetry_turn = 1U;
+	sim_tx_errno = ENOBUFS;
+	assert(omci_olt_poll_onu_telemetry(&ctx, o) == -ENOBUFS);
+	assert(!o->poll_ms && o->sync_unanswered == unanswered);
+	sim_tx_errno = 0;
+	o->telemetry_turn = 3U;
+	sim_tx_short = true;
+	assert(omci_olt_poll_onu_telemetry(&ctx, o) == -EIO);
+	assert(!o->poll_ms && o->sync_unanswered == unanswered);
+	sim_tx_short = false;
+
+	sim_burst_dbm = -40.0;
+	run_daemon_loop(1);
+	assert(!o->olt_rx_valid);
+	sim_burst_dbm = 0.0;
+	run_daemon_loop(1);
+	assert(o->olt_rx_valid && o->olt_rx_dbm == 0.0);
+
 	/* Verify isolate & unisolate */
 	assert(fpga132_olt_isolate_onu(&ctx, 0U, true) == 0);
 	assert(ctx.onus[0].blocked &&
 	       ctx.onus[0].state == ONU_STATE_ROGUE_ISOLATED);
 	assert(sim_last_datapath_mask == 0U);
+	assert(!o->olt_rx_valid && !o->onu_rx_valid && !o->onu_tx_valid);
 	assert(fpga132_olt_isolate_onu(&ctx, 0U, false) == 0);
 	assert(!ctx.onus[0].blocked && ctx.onus[0].enable_sn_left == 120U);
 }

@@ -33,6 +33,7 @@
 				"luci.zte_fttr": [
 					"set_global",
 					"set_loid",
+					"set_receiver",
 					"set_mgmt",
 					"save_onu",
 					"delete_onu",

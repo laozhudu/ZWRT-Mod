@@ -154,6 +154,7 @@ static void zx201_dba_try_recover(struct fttr_ctx *ctx);
 #define ZX201_DBA_RECOVER_AFTER	3U
 #define ZX201_DBA_RECOVER_GAP_SEC	30LL
 static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id);
+static uint8_t zx201_t3_ranged_want(const struct fttr_ctx *ctx);
 static void zx201_dba_leftover(struct fttr_ctx *ctx);
 static int zx201_dba_static_start(struct fttr_ctx *ctx, uint32_t id);
 
@@ -278,6 +279,137 @@ int zx201_olt_diag(void)
 }
 
 /*
+ * Global URX counters for diagnosing a slave the receiver does not hear
+ * (fxfall/ZWRT#323). Fields as in g_ponmac_gpon_urx_*_reg / gpon_urx_tab:
+ * all RO and free running (the daemon reads 0x030234 every poll and it keeps
+ * counting), so only differences mean something. The 8-bit fields can wrap
+ * within one poll: there only "moved or not" is safe to read.
+ */
+static const uint32_t zx201_urx_ctr_regs[ZX201_URX_CTR_REGS] = {
+	0x0302a0U,	/* 0 ugtc_bstseop_cnt */
+	0x0302a1U,	/* 1 ugtc_alloc_cnt */
+	0x0302a2U,	/* 2 ugtc_ploam_cnt */
+	0x030233U,	/* 3 plm_crc_err_cnt (+ plm_full_drop_cnt) */
+	0x030234U,	/* 4 plm_crc_ok_cnt */
+	0x030235U,	/* 5 no_message_cnt */
+	0x030280U,	/* 6 dbg_urc_reg1 */
+	0x030282U,	/* 7 urc_sync */
+	0x030283U,	/* 8 urc_ed */
+	0x030284U,	/* 9 urc_sync_fail */
+	0x030285U,	/* 10 urc_ed_fail */
+	0x030261U,	/* 11 dbg_delim_reg1 */
+	0x0302a7U,	/* 12 ugtc_aiferr_cnt */
+	0x030270U,	/* 13 bip_err_cnt */
+};
+
+static const struct {
+	const char *name;
+	uint8_t reg, shift, bits;
+} zx201_urx_ctr_fields[ZX201_URX_CTR_FIELDS] = {
+	{ "burst_sop", 0, 16, 16 },
+	{ "burst_eop", 0, 0, 16 },
+	{ "alloc", 1, 0, 16 },
+	{ "ploam", 2, 0, 16 },
+	{ "plm_full_drop", 3, 16, 16 },
+	{ "plm_crc_err", 3, 0, 16 },
+	{ "plm_crc_ok", 4, 0, 16 },
+	{ "no_message", 5, 0, 16 },
+	{ "urc_sync_miss", 6, 16, 16 },
+	{ "urc_req_num", 6, 0, 16 },
+	{ "urc_sync", 7, 0, 16 },
+	{ "urc_ed", 8, 0, 16 },
+	{ "urc_sync_fail_sn", 9, 24, 8 },
+	{ "urc_sync_fail", 9, 0, 8 },
+	{ "urc_ed_fail_sn", 10, 24, 8 },
+	{ "urc_ed_fail", 10, 0, 8 },
+	{ "delim_sync", 11, 24, 8 },
+	{ "delim_err", 11, 16, 8 },
+	{ "delim_sop", 11, 8, 8 },
+	{ "delim_eop", 11, 0, 8 },
+	{ "onuid_nomatch", 12, 24, 8 },
+	{ "eop_after", 12, 16, 8 },
+	{ "eop_before", 12, 8, 8 },
+	{ "sop_before", 12, 0, 8 },
+	{ "bip_err", 13, 0, 24 },
+};
+
+/* Field indexes used below */
+enum {
+	URXC_SOP = 0, URXC_ALLOC = 2, URXC_PLOAM = 3, URXC_CRC_ERR = 5,
+	URXC_CRC_OK = 6, URXC_NO_MSG = 7, URXC_SYNC = 10, URXC_ED = 11,
+	URXC_SYNC_FAIL = 13, URXC_ED_FAIL = 15,
+};
+
+uint32_t zx201_urx_ctr_reg(unsigned int i)
+{
+	return i < ZX201_URX_CTR_REGS ? zx201_urx_ctr_regs[i] : 0U;
+}
+
+const char *zx201_urx_ctr_name(unsigned int i)
+{
+	return i < ZX201_URX_CTR_FIELDS ? zx201_urx_ctr_fields[i].name : "";
+}
+
+/* Reads only; -EIO if any register could not be read */
+int zx201_urx_counters_read(struct fttr_ctx *ctx, uint32_t raw[ZX201_URX_CTR_REGS])
+{
+	int rc = 0;
+
+	for (unsigned int i = 0; i < ZX201_URX_CTR_REGS; i++) {
+		raw[i] = 0;
+		if (zx201_reg_read(ctx, zx201_urx_ctr_regs[i], &raw[i]) < 0)
+			rc = -EIO;
+	}
+	return rc;
+}
+
+/* Once per poll: the difference to the previous poll, per field */
+static void zx201_urx_counters_update(struct fttr_ctx *ctx)
+{
+	uint32_t raw[ZX201_URX_CTR_REGS];
+	int64_t now = fttr_mono_ms();
+
+	if (zx201_urx_counters_read(ctx, raw) < 0) {
+		ctx->urx_ctr_have = false;
+		ctx->urx_ctr_valid = false;
+		return;
+	}
+	/* After the laser was off, or a long stall, start over: the 16-bit
+	 * fields may have wrapped
+	 */
+	ctx->urx_ctr_valid = false;
+	if (ctx->urx_ctr_have && now - ctx->urx_ctr_read_ms <= 30000) {
+		for (unsigned int i = 0; i < ZX201_URX_CTR_FIELDS; i++) {
+			const unsigned int r = zx201_urx_ctr_fields[i].reg;
+			const unsigned int sh = zx201_urx_ctr_fields[i].shift;
+			const uint32_t m = (1U << zx201_urx_ctr_fields[i].bits) - 1U;
+
+			ctx->urx_ctr_delta[i] = ((raw[r] >> sh) - (ctx->urx_ctr_raw[r] >> sh)) & m;
+		}
+		ctx->urx_ctr_ms = (uint32_t)(now - ctx->urx_ctr_read_ms);
+		ctx->urx_ctr_valid = true;
+	}
+	memcpy(ctx->urx_ctr_raw, raw, sizeof(raw));
+	ctx->urx_ctr_read_ms = now;
+	ctx->urx_ctr_have = true;
+}
+
+/* The counters that tell "no light" from "light but no delimiter" */
+static void zx201_urx_counters_summary(const struct fttr_ctx *ctx, char *buf, size_t len)
+{
+	const uint32_t *d = ctx->urx_ctr_delta;
+
+	if (!ctx->urx_ctr_valid) {
+		snprintf(buf, len, "urx counters not read yet");
+		return;
+	}
+	snprintf(buf, len, "urx last %ums: sop=%u alloc=%u ploam=%u crc_ok=%u crc_err=%u no_msg=%u urc_ed=%u urc_sync=%u sync_fail=%u ed_fail=%u",
+		 ctx->urx_ctr_ms, d[URXC_SOP], d[URXC_ALLOC], d[URXC_PLOAM],
+		 d[URXC_CRC_OK], d[URXC_CRC_ERR], d[URXC_NO_MSG], d[URXC_ED],
+		 d[URXC_SYNC], d[URXC_SYNC_FAIL], d[URXC_ED_FAIL]);
+}
+
+/*
  * Some ZX279201 companion revisions (non-A G7615V2 batch) return a stable
  * 0xffffffff from the chip-ID register even though the SPI/read path is fine.
  * The kernel 433-mfd-zx279201 patch accepts these after zx201_verify_read_path()
@@ -339,16 +471,6 @@ const char *zx201_native_profile(const struct fttr_ctx *ctx)
 	       ctx->native_set == FTTR_NATIVE_G7615V2 ? "g7615v2" : "legacy";
 }
 
-/* Type 3 preamble before or after ranging, in bytes */
-static uint8_t zx201_t3_default(const struct fttr_ctx *ctx, bool ranged)
-{
-	if (!ctx->urx_2x && ctx->urx_prof != FTTR_URX_STOCK)
-		return FTTR_T3_NATIVE;
-	if (ctx->urx_prof != FTTR_URX_STOCK)
-		return ranged ? FTTR_T3_RANGED_LEGACY : FTTR_T3_PRERANGED_LEGACY;
-	return ranged ? FTTR_T3_RANGED : FTTR_T3_PRERANGED;
-}
-
 /* ITU-T G.984.3 Upstream_Overhead: [0]=guard(0x20), [1]=type1(0), [2]=type2(0),
  * [3]=type3_pat(0xaa), [4..6]=delimiter(0xab,0x59,0x83), [7]=flags (stock 0x20,
  * E=1 pre-assigned delay), [8..9]=pre_eqd(0).
@@ -377,7 +499,9 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
  * native receiver is the branch of the stock driver for chip type 0xffff, so
  * other chips keep the older values there. Boards with that chip ID cannot be
  * told apart by the hardware, but were tested with different setups: there
- * auto is what the board name says (ctx->native_auto).
+ * auto is what the board name says (ctx->native_auto). Symmetric
+ * slaves (uci gpon_sym) need the stock setup of the 2x one, which stock runs
+ * for both rates; a SerDes that samples at 1.244G cannot receive them.
  */
 static int zx201_urx_detect(struct fttr_ctx *ctx, uint32_t id, uint32_t *rate)
 {
@@ -398,6 +522,15 @@ static int zx201_urx_detect(struct fttr_ctx *ctx, uint32_t id, uint32_t *rate)
 	if (!ctx->urx_2x && ctx->cfg.urx_profile == FTTR_URX_STOCK && id != 0xffffffffU)
 		fprintf(stderr, "zte-fttrd: urx_profile 'stock' ignored: native receiver, but chip_id=0x%08x\n",
 			id);
+	ctx->sym = ctx->cfg.gpon_sym && ctx->urx_2x;
+	if (ctx->sym) {
+		fprintf(stderr, "zte-fttrd: experimental gpon_sym on: 2.488G symmetric slaves accepted next to 1.244G ones%s\n",
+			ctx->cfg.urx_profile == FTTR_URX_LEGACY ?
+			", urx_profile legacy ignored" : "");
+		ctx->urx_prof = FTTR_URX_STOCK;
+	} else if (ctx->cfg.gpon_sym) {
+		fprintf(stderr, "zte-fttrd: gpon_sym ignored: the receiver of this board runs at 1.244G\n");
+	}
 	return 0;
 }
 
@@ -695,6 +828,9 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 
 	/* Enable broadcast discovery Alloc-ID 0x00fe in GURX T-CONT table */
 	(void)zx201_set_tcont_entry(ctx, 0x00feU, 0xfeU, true);
+	/* Stock leaves the one of symmetric discovery off, as it is after reset */
+	if (ctx->sym)
+		(void)zx201_set_tcont_entry(ctx, FTTR_SYM_SN_ALLOC, 0xffU, false);
 	/* Drift control reads the URX tables. Check the indirect read path
 	 * with known answers that differ from what data0 last held: write an
 	 * unused entry (Alloc-ID 0x00fd) to 0, then read 0x00fe back (0x1fe)
@@ -710,7 +846,7 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 			zx201_urx_read(ctx, ZX201_URX_MEM_TCONT, 0x00fdU, &v2) == 0 &&
 			(v2 & 0x1ffU) == 0U;
 		if (!ctx->urx_ind_ok)
-			fprintf(stderr, "zte-fttrd: URX indirect read failed (0x%08x 0x%08x), drift control and burst counts off\n",
+			fprintf(stderr, "zte-fttrd: URX indirect read failed (0x%08x 0x%08x), drift control off\n",
 				v1, v2);
 	}
 
@@ -761,9 +897,7 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	 * gives the UX3326 TIA and the ZX279201 BCDR time to settle.
 	 */
 	uint8_t overhead[10];
-	const uint8_t ext_burst[10] = {
-		zx201_t3_default(ctx, false), zx201_t3_default(ctx, true)
-	};
+	const uint8_t ext_burst[10] = { zx201_t3_preranged(ctx), zx201_t3_ranged(ctx) };
 
 	zx201_upstream_overhead(ctx, overhead);
 	if (zx201_send_ploamd_checked(ctx, 0xffU, 0x01U, overhead, id) < 0 ||
@@ -1103,11 +1237,17 @@ static int zx201_set_gem_dest(struct fttr_ctx *ctx, uint16_t gem_port, uint8_t d
 #define ZX201_BWM_END_OF_MAP		(1U << 25)
 #define ZX201_BWM_END_OF_FRM		(1U << 24)
 #define ZX201_BWM_PLOAM_EN		(1U << 10)
+#define ZX201_BWM_RATEMODE		(1U << 2)	/* the burst is sent at 2.488G */
 
 struct zx201_bwm_entry {
 	uint32_t hi;
 	uint32_t lo;
 };
+
+static uint32_t zx201_rm(uint8_t rate)
+{
+	return rate == FTTR_RATE_SYM ? ZX201_BWM_RATEMODE : 0U;
+}
 
 static struct zx201_bwm_entry zx201_make_bwm(uint16_t alloc_id, uint16_t start,
 					     uint16_t stop, uint32_t flags)
@@ -1280,6 +1420,14 @@ static void zx201_dba_try_recover(struct fttr_ctx *ctx)
 	fprintf(stderr, "zte-fttrd: BWmap recovery: static DBA maps restored\n");
 }
 
+/* No data grant before the slave has its Alloc-ID (omci_model 'stock' may hold it
+ * back): nobody would answer it, and the receiver may count that as errors
+ */
+static bool zx201_data_granted(const struct fttr_ctx *ctx, const struct fttr_onu *o)
+{
+	return fttr_onu_service_open(ctx, o) && !o->alloc_held;
+}
+
 static void zx201_dba_static_map(struct fttr_ctx *ctx)
 {
 	struct zx201_bwm_entry map[FTTR_MAX_ONUS * 2 + 2];
@@ -1290,7 +1438,7 @@ static void zx201_dba_static_map(struct fttr_ctx *ctx)
 		if (!ctx->onus[i].present || !ctx->onus[i].online || ctx->onus[i].blocked)
 			continue;
 		online_slots[n_on++] = i;
-		n_svc += fttr_onu_service_open(ctx, &ctx->onus[i]);
+		n_svc += zx201_data_granted(ctx, &ctx->onus[i]);
 	}
 
 	if (n_on == 0) {
@@ -1309,6 +1457,7 @@ static void zx201_dba_static_map(struct fttr_ctx *ctx)
 	 * bursts the second one would need its own preamble gap.
 	 * One that has not passed LOID authentication takes room for its OMCC
 	 * burst only and leaves the rest to the others.
+	 * The split is in time: a 2.488G slave sends twice the bytes in it.
 	 */
 	const uint16_t omci_len = 256;
 	const uint16_t omcc_only = omci_len + FTTR_BURST_GAP;
@@ -1322,21 +1471,22 @@ static void zx201_dba_static_map(struct fttr_ctx *ctx)
 		struct fttr_onu *o = &ctx->onus[online_slots[k]];
 		uint16_t s2 = (uint16_t)(s1 + omci_len);
 		uint16_t e2 = (uint16_t)(s1 + share - FTTR_BURST_GAP - 1U);
-		uint32_t f2 = ZX201_BWM_LAST_OF_BURST;
+		const uint32_t rm = zx201_rm(o->rate);
+		uint32_t f2 = ZX201_BWM_LAST_OF_BURST | rm;
 
 		if (k == n_on - 1)
 			f2 |= ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP;
 		/* Not authenticated (yet): the OMCC grant alone, one burst */
-		if (!fttr_onu_service_open(ctx, o)) {
+		if (!zx201_data_granted(ctx, o)) {
 			map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
 						    ZX201_BWM_FIRST_OF_BURST |
-						    ZX201_BWM_PLOAM_EN | f2);
+						    ZX201_BWM_PLOAM_EN | f2 | rm);
 			s1 = (uint16_t)(s1 + omcc_only);
 			continue;
 		}
 		map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
 					    ZX201_BWM_FIRST_OF_BURST |
-					    ZX201_BWM_PLOAM_EN);
+					    ZX201_BWM_PLOAM_EN | rm);
 		map[idx++] = zx201_make_bwm(o->alloc_id, s2, e2, f2);
 		s1 = (uint16_t)(s1 + share);
 	}
@@ -1469,6 +1619,21 @@ static int zx201_dba_tbl_write(struct fttr_ctx *ctx, uint16_t alloc,
 	return zx201_dba_ind_done(ctx) ? 0 : -ETIMEDOUT;
 }
 
+/* Debug only: the engine's act/req of an entry (read outside tbl_req) */
+static int zx201_dba_tbl_read(struct fttr_ctx *ctx, uint16_t alloc,
+			      uint32_t w[FTTR_DBA_WORDS])
+{
+	if (zx201_reg_write(ctx, ZX201_REG_DBA_BWMCMD, ZX201_DBA_IND_RD |
+			    (ZX201_DBA_MEM_TCONT_CFG << 20) | alloc) < 0 ||
+	    !zx201_dba_ind_done(ctx))
+		return -EIO;
+	for (unsigned int i = 0; i < FTTR_DBA_WORDS; i++) {
+		if (zx201_reg_read(ctx, ZX201_REG_DBA_BWMDAT(i), &w[i]) < 0)
+			return -EIO;
+	}
+	return 0;
+}
+
 /* tcont_dynamic_table: BIT3 alloc_en, [1:0] burstprofile */
 static int zx201_dba_dyn_write(struct fttr_ctx *ctx, uint16_t alloc, uint32_t val)
 {
@@ -1571,6 +1736,7 @@ static void zx201_dba_forget(struct fttr_ctx *ctx)
 	ctx->dba_gap_head = FTTR_DBA_NONE;
 	ctx->dba_new_head = FTTR_DBA_NONE;
 	ctx->dba_gap_num = 0;
+	ctx->dba_hw_valid = false;
 	ctx->dba_regs_valid = false;
 	ctx->dba_eom_have = false;
 	ctx->dba_eom_seen = false;
@@ -1588,6 +1754,7 @@ static void zx201_dba_forget(struct fttr_ctx *ctx)
 		o->dba_wd_struck = false;
 		o->dba_alive_mono = 0;
 		o->dba_ctr_valid = false;
+		o->dba_tbl_valid = false;
 	}
 }
 
@@ -1758,7 +1925,9 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 	if (!rc)
 		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_BR_CFG1, 0x7U << 6, 3U << 6,
 				       id, "dba_br_cfg1");
-	/* sym_gpon_cfg: stock passes 0, symmetric slaves or not (@0x26b0ac) */
+	/* Leave the global rate at zero. Each T-CONT and ranging window
+	 * carries its own rate, including for symmetric GPON.
+	 */
 	if (!rc)
 		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_SYM_GPON_CFG, 0x3U, 0U, id, "dba_sym_gpon_cfg");
 	/* ploam_ctrl {queue_status 0, ploam_en 0, time 3} (@0x26b1e4) */
@@ -1810,18 +1979,19 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 		return -EIO;
 
 	ctx->dba_hw = true;
+	ctx->dba_hw_valid = true;
 	ctx->dba_active = true;	/* discovery runs on the normal pace */
 	ctx->dba_reason = FTTR_DBA_R_NONE;
 	zx201_dba_guard_reset();
-	fprintf(stderr, "zte-fttrd: hardware DBA on (stock SR-DBA: sleft %u/%u, burst gap 0x%x, OMCC %u bytes/map, data fix %u ass %u B/s, max %u Mb/s; guaranteed_mbps %u max_mbps %u; %lld ms)\n",
+	fprintf(stderr, "zte-fttrd: hardware DBA on (stock SR-DBA: sleft %u/%u, burst gap 0x%x, OMCC %u bytes/map, data fix %u ass %u B/s, max %u/%u Mb/s; guaranteed_mbps %u max_mbps %u; %lld ms)\n",
 		FTTR_DBA_SLEFT0, FTTR_DBA_SLEFT1, FTTR_DBA_BURST_GAP, FTTR_DBA_OMCC_UNITS,
-		FTTR_DBA_FIX_BPS, FTTR_DBA_ASS_BPS, FTTR_DBA_MAX_MBPS,
+		FTTR_DBA_FIX_BPS, FTTR_DBA_ASS_BPS, FTTR_DBA_MAX_MBPS, FTTR_DBA_MAX_MBPS_SYM,
 		ctx->cfg.guaranteed_mbps, ctx->cfg.max_mbps, (long long)(fttr_mono_ms() - t0));
+	if (zx201_t3_ranged_want(ctx) > FTTR_T3_RANGED_MAX_HW)
+		fprintf(stderr, "zte-fttrd: type 3 preamble after ranging %u limited to %u: hw DBA leaves 0x%x bytes between bursts\n",
+			zx201_t3_ranged_want(ctx), FTTR_T3_RANGED_MAX_HW, FTTR_DBA_BURST_GAP);
 	if (ctx->native_set == FTTR_NATIVE_G7615V2)
 		fprintf(stderr, "zte-fttrd: hardware DBA was never tested with the receiver setup of the G7615V2\n");
-	else if (!ctx->urx_2x && ctx->native_set == FTTR_NATIVE_LEGACY)
-		fprintf(stderr, "zte-fttrd: hardware DBA on a native 1.244G receiver: its %u byte preamble all but fills the %u bytes between bursts\n",
-			zx201_t3_default(ctx, true), FTTR_DBA_BURST_GAP);
 	if (!ctx->urx_ind_ok)
 		fprintf(stderr, "zte-fttrd: hardware DBA watchdog judges by PLOAMu and OMCI only (no burst counts without the URX indirect read)\n");
 	return 0;
@@ -1891,8 +2061,8 @@ static int zx201_dba_sync(struct fttr_ctx *ctx)
 			continue;
 		}
 		in[n_in].onu_id = o->onu_id;
-		in[n_in].rate = FTTR_RATE_GPON;
-		in[n_in].data = fttr_onu_service_open(ctx, o);
+		in[n_in].rate = o->rate;
+		in[n_in].data = zx201_data_granted(ctx, o);
 		n_in++;
 	}
 	fttr_dba_build(in, n_in, ctx->cfg.guaranteed_mbps, ctx->cfg.max_mbps, &t);
@@ -2050,7 +2220,7 @@ stuck:
  *    not cost a long outage, but undone if no slave is heard under static.
  *    Not if a slave that is not judged was heard well after them (more
  *    than FTTR_DBA_WD_SPREAD_SEC): a slave whose silence proves nothing
- *    (bursts not counted and not asked over OMCI every poll: no
+ *    (bursts not counted and not asked over OMCI every poll: 2.488G or no
  *    URX counts, LOID pending or rejected) still shows grants when it is
  *    heard, so the others were unplugged. Heard within that of them, it
  *    may have fallen silent with them (OMCI is stamped as it comes, bursts
@@ -2058,7 +2228,7 @@ stuck:
  * Life is a counted burst (the poll's burst_det_delta, which needs the URX
  * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
  * neither). Each slave is judged over FTTR_DBA_WD_SEC only when its bursts
- * are counted (in this O5, or it is newly ranged), else over
+ * are counted (this O5; a newly ranged one if 1.244G), else over
  * FTTR_DBA_WD_NOBURST_SEC, and then only if it is asked over OMCI every poll.
  * Slaves that were online while the laser was off are judged only once
  * heard after it.
@@ -2110,12 +2280,23 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 			}
 		}
 		if (!o->dba_alive) {
-			wd = ctx->urx_ind_ok ?
+			wd = ctx->urx_ind_ok && o->rate == FTTR_RATE_GPON ?
 			     FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
 			if (now - o->dba_omcc_mono >= wd) {
 				fresh = o;
-				if (!o->dba_wd_struck)
+				/* A 2.488G slave that never gets through is more
+				 * likely a receive problem at that rate: no strike,
+				 * or it would cost the 1.244G slaves the hw DBA
+				 */
+				if (o->rate == FTTR_RATE_SYM) {
+					if (!o->dba_wd_logged) {
+						o->dba_wd_logged = true;
+						fprintf(stderr, "zte-fttrd: onu=%u SN=%s (2.488G) nothing from it since its T-CONT was written: not counted against the hardware DBA\n",
+							o->onu_id, o->sn);
+					}
+				} else if (!o->dba_wd_struck) {
 					due[n_due++] = o;
+				}
 			}
 			continue;
 		}
@@ -2358,7 +2539,7 @@ static void zx201_dba_poll(struct fttr_ctx *ctx, int64_t now)
 
 		if (!o->present || !o->online || o->blocked)
 			continue;
-		/* Raw values, for ubus only */
+		/* Raw values; whether they clear on read is for the bench to say */
 		o->dba_ctr_valid = ctx->urx_ind_ok &&
 			zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DBRU_VLD, &o->dba_vld_dbru) == 0 &&
 			zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DBRU_ERR, &o->dba_err_dbru) == 0;
@@ -2367,6 +2548,17 @@ static void zx201_dba_poll(struct fttr_ctx *ctx, int64_t now)
 				zx201_urx_read(ctx, ZX201_URX_MEM_TCONT_STAT, al[k] * 2U, &o->dba_pl[k]) == 0 &&
 				zx201_urx_read(ctx, ZX201_URX_MEM_TCONT_STAT, al[k] * 2U + 1U, &o->dba_idle[k]) == 0 &&
 				zx201_urx_read(ctx, ZX201_URX_MEM_DBRU, al[k], &o->dba_dbru[k]) == 0;
+		}
+		o->dba_tbl_valid = false;
+		if (ctx->cfg.debug) {
+			uint32_t w[FTTR_DBA_WORDS];
+
+			o->dba_tbl_valid = true;
+			for (int k = 0; k < 2 && o->dba_tbl_valid; k++) {
+				o->dba_tbl_valid = zx201_dba_tbl_read(ctx, al[k], w) == 0;
+				o->dba_act[k] = fttr_dba_field_get(w, 115, 96);
+				o->dba_req[k] = fttr_dba_field_get(w, 147, 128);
+			}
 		}
 	}
 	zx201_dba_watchdog(ctx, now);
@@ -2396,7 +2588,7 @@ int zx201_dba_manual_static(struct fttr_ctx *ctx)
 	return 0;
 }
 
-/* ubus action dba_test_block (test only): every T-CONT switched off and kept
+/* ubus action dba_test_block (bench T7): every T-CONT switched off and kept
  * off, as if the engine gave no grants, until the watchdog falls back
  */
 int zx201_dba_test_block(struct fttr_ctx *ctx)
@@ -2417,9 +2609,12 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 		zx201_dba_static_map(ctx);
 }
 
-/* alt: listen with the second reset lead; ONUs in O5 may lose a few frames */
+/* alt: listen with the second reset lead; ONUs in O5 may lose a few frames.
+ * rate: FTTR_RATE_SYM plays the stock window for symmetric slaves, ratemode in
+ * all four entries and a grant of 7 units.
+ */
 static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
-					bool is_sn, bool alt)
+					bool is_sn, bool alt, uint8_t rate)
 {
 	/* GPON ranging quiet window (4-entry BWmap):
 	 * Entry 0 (Frame 0):   0x850ff000 (FIRST|RANG_WIN|END_OF_FRM, 30..19439)
@@ -2428,26 +2623,29 @@ static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
 	 * Entry 3 (Frame 1c):  0x470ff000 (LAST|RANG_WIN|END_OF_FRM|END_OF_MAP, 14214..19400)
 	 */
 	struct zx201_bwm_entry qwin[4];
+	const uint32_t rm = zx201_rm(rate);
+	const uint16_t stop = rate == FTTR_RATE_SYM ? FTTR_SYM_GRANT_STOP : 14213U;
 	uint32_t f_grant = ZX201_BWM_FIRST_OF_BURST | ZX201_BWM_LAST_OF_BURST |
-			   ZX201_BWM_PLOAM_EN |
+			   ZX201_BWM_PLOAM_EN | rm |
 			   (is_sn ? ZX201_BWM_SN_ACCESS : ZX201_BWM_RANG_ACCESS);
 
 	/* Only the legacy 2x setup has a second lead */
-	if (ctx->urx_prof != FTTR_URX_LEGACY)
+	if (rm || ctx->urx_prof != FTTR_URX_LEGACY)
 		alt = false;
 
 	/* The other reset lead changes how online ONUs are received too */
 	if (alt)
 		ctx->drift_disturbed = true;
+	ctx->qwin_rate = rate;
 
 	qwin[0] = zx201_make_bwm(0x00ffU, 30, 19439,
 				 ZX201_BWM_FIRST_OF_BURST | ZX201_BWM_RANG_WIN |
-				 ZX201_BWM_END_OF_FRM);
-	qwin[1] = zx201_make_bwm(0x00ffU, 0, 14200, ZX201_BWM_RANG_WIN);
-	qwin[2] = zx201_make_bwm(alloc_id, 14201, 14213, f_grant);
-	qwin[3] = zx201_make_bwm(0x00ffU, 14214, 19400,
+				 ZX201_BWM_END_OF_FRM | rm);
+	qwin[1] = zx201_make_bwm(0x00ffU, 0, 14200, ZX201_BWM_RANG_WIN | rm);
+	qwin[2] = zx201_make_bwm(alloc_id, 14201, stop, f_grant);
+	qwin[3] = zx201_make_bwm(0x00ffU, (uint16_t)(stop + 1U), 19400,
 				 ZX201_BWM_LAST_OF_BURST | ZX201_BWM_RANG_WIN |
-				 ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP);
+				 ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP | rm);
 	/* hw DBA: the same window through SN memory, played once in the
 	 * engine's next map (stock sendnum 1; it runs in every discovery round)
 	 */
@@ -2484,7 +2682,7 @@ static void zx201_send_ploamd_repeat(struct fttr_ctx *ctx, uint8_t onu_id,
 }
 
 /* Assign_Alloc-ID (msg_id=0x0a): Data T-CONT = 0x100 + onu_id */
-static void zx201_send_assign_alloc(struct fttr_ctx *ctx, const struct fttr_onu *o)
+static void zx201_send_assign_alloc(struct fttr_ctx *ctx, struct fttr_onu *o)
 {
 	uint8_t aa_pl[10] = { 0 };
 
@@ -2492,6 +2690,99 @@ static void zx201_send_assign_alloc(struct fttr_ctx *ctx, const struct fttr_onu 
 	aa_pl[1] = (uint8_t)((o->alloc_id & 0x0fU) << 4);
 	aa_pl[2] = 0x01; /* GPON GEM payload */
 	zx201_send_ploamd_repeat(ctx, o->onu_id, 0x0aU, aa_pl, 3);
+	o->alloc_ack = FTTR_ALLOC_ACK_WAIT;
+	o->alloc_sent_ms = fttr_mono_ms();
+}
+
+/* The data Alloc-ID as the configured OMCI model has it. The stock master sends
+ * Encrypted_Port-ID (msg_id=0x08) for the data GEM first, flag 0 (not encrypted):
+ * its states "configure port id", then "configure alloc id". Only to a stock
+ * slave: before patch 738 the PON driver of ZWRT took 0x08 for Assign_Alloc-ID.
+ */
+static void zx201_send_data_alloc(struct fttr_ctx *ctx, struct fttr_onu *o)
+{
+	if (ctx->cfg.omci_stock && o->omci_stock_slave) {
+		uint8_t ep_pl[10] = { 0x02 }; /* port ID valid */
+
+		ep_pl[1] = (uint8_t)((o->data_gem >> 4) & 0xffU);
+		ep_pl[2] = (uint8_t)((o->data_gem & 0x0fU) << 4);
+		zx201_send_ploamd_repeat(ctx, o->onu_id, 0x08U, ep_pl, 3);
+		o->ptid_sent = true;
+		o->ptid_ack = true;
+	}
+	o->alloc_held = false;
+	o->alloc_resends = 0;
+	zx201_send_assign_alloc(ctx, o);
+}
+
+/* With omci_model 'stock' a slave not known to be a stock one gets its Alloc-ID
+ * once its MIB upload has told, see zx201_olt_config_alloc(), and no data grant
+ * until then
+ */
+static void zx201_open_data_alloc(struct fttr_ctx *ctx, struct fttr_onu *o)
+{
+	if (ctx->cfg.omci_stock && !o->omci_stock_slave)
+		o->alloc_held = true;
+	else
+		zx201_send_data_alloc(ctx, o);
+}
+
+/* The MIB upload is over and the service model comes next. A stock slave that
+ * has its Alloc-ID, but had no Encrypted_Port-ID, gets both: an Alloc-ID it has
+ * already it only acknowledges.
+ */
+void zx201_olt_config_alloc(struct fttr_ctx *ctx, struct fttr_onu *o)
+{
+	const bool held = o->alloc_held;
+
+	if (held || (o->omci_stock && !o->ptid_sent))
+		zx201_send_data_alloc(ctx, o);
+	if (held)
+		zx201_dba_rebuild_steady_map(ctx);
+}
+
+/* Acknowledge (0x09): ID of the message it is for, then that message from its
+ * first byte: ONU-ID, ID, 7 bytes of content. A slave gets only one Alloc-ID, so
+ * the ID will do; the content is logged as it came. Every copy the hardware sent
+ * is acknowledged, one line is enough.
+ */
+static void zx201_ploam_ack(struct fttr_onu *o, const uint8_t data[10])
+{
+	if (data[0] == 0x08U && o->ptid_ack) {
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s acknowledged Encrypted_Port-ID (0x08) 0x%x (echo %02x %02x %02x)\n",
+			o->onu_id, o->sn, o->data_gem, data[3], data[4], data[5]);
+		o->ptid_ack = false;
+	}
+	if (data[0] != 0x0aU || o->alloc_ack == FTTR_ALLOC_ACK_NONE)
+		return;
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s acknowledged Assign_Alloc-ID (0x0a) 0x%x (echo %02x %02x %02x)%s\n",
+		o->onu_id, o->sn, o->alloc_id, data[3], data[4], data[5],
+		o->alloc_ack == FTTR_ALLOC_ACK_LATE ? ", late" : "");
+	o->alloc_ack = FTTR_ALLOC_ACK_NONE;
+}
+
+/* Right after the PLOAMu FIFO was read */
+static void zx201_ploam_ack_tick(struct fttr_ctx *ctx)
+{
+	const int64_t now = fttr_mono_ms();
+
+	for (int i = 0; i < FTTR_MAX_ONUS && !ctx->relight_pending; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if (!o->present || !o->online || o->alloc_ack != FTTR_ALLOC_ACK_WAIT ||
+		    now - o->alloc_sent_ms < FTTR_ACK_MS)
+			continue;
+		o->alloc_ack = FTTR_ALLOC_ACK_LATE;
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s Assign_Alloc-ID (0x0a) 0x%x not acknowledged after %lld ms%s\n",
+			o->onu_id, o->sn, o->alloc_id, (long long)(now - o->alloc_sent_ms),
+			ctx->cfg.omci_stock && o->alloc_resends < FTTR_ACK_RESENDS ?
+			", sending it again" : "");
+		/* Not in the usual model, whose messages stay as they are */
+		if (ctx->cfg.omci_stock && o->alloc_resends < FTTR_ACK_RESENDS) {
+			o->alloc_resends++;
+			zx201_send_assign_alloc(ctx, o);
+		}
+	}
 }
 
 /* URSM destinations of the data GEMs. Closed means dropped: the tables outlive
@@ -2509,6 +2800,16 @@ static void zx201_set_service_gems(struct fttr_ctx *ctx, const struct fttr_onu *
 	(void)zx201_set_gem_dest(ctx, o->data_gem, svc ? 1U : 0U); /* 1 = ETH DATA 0x0702 */
 	(void)zx201_set_gem_dest(ctx, 0x0ffdU, shared);     /* Multicast GEM */
 	(void)zx201_set_gem_dest(ctx, 0x0ffeU, shared);     /* Broadcast GEM */
+}
+
+static bool zx201_sym_online(const struct fttr_ctx *ctx)
+{
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		if (ctx->onus[i].present && ctx->onus[i].online &&
+		    ctx->onus[i].rate == FTTR_RATE_SYM)
+			return true;
+	}
+	return false;
 }
 
 static int zx201_online_count(const struct fttr_ctx *ctx)
@@ -2529,11 +2830,58 @@ static void zx201_send_ranging_time(struct fttr_ctx *ctx, const struct fttr_onu 
 	zx201_send_ploamd_repeat(ctx, o->onu_id, 0x04U, pl, 3);
 }
 
-static void zx201_send_burst_length(struct fttr_ctx *ctx, uint8_t onu_id, uint8_t t3)
+/*
+ * Type 3 preamble lengths in use. The uci overrides apply to a 1.244G native
+ * receiver only: with 2x oversampling zx201_tune_onu() sweeps the preamble,
+ * and its table must stay as it is.
+ */
+uint8_t zx201_t3_preranged(const struct fttr_ctx *ctx)
 {
-	const uint8_t pl[10] = { zx201_t3_default(ctx, false), t3 };
+	if (ctx->urx_2x)
+		return zx201_urx_stock(ctx) ? FTTR_T3_PRERANGED : FTTR_T3_PRERANGED_LEGACY;
+	return ctx->cfg.t3_preranged ? ctx->cfg.t3_preranged : FTTR_T3_NATIVE;
+}
+
+_Static_assert(FTTR_T3_NATIVE == FTTR_T3_PRERANGED,
+	       "both native setups have the stock preamble before ranging");
+_Static_assert(FTTR_T3_NATIVE <= FTTR_T3_RANGED_MAX,
+	       "native preamble does not fit the gap of the static map");
+
+/* Before the limit of the hw DBA gap */
+static uint8_t zx201_t3_ranged_want(const struct fttr_ctx *ctx)
+{
+	if (ctx->urx_2x)
+		return zx201_urx_stock(ctx) ? FTTR_T3_RANGED : FTTR_T3_RANGED_LEGACY;
+	return ctx->cfg.t3_ranged ? ctx->cfg.t3_ranged :
+	       ctx->native_set != FTTR_NATIVE_LEGACY ? FTTR_T3_RANGED : FTTR_T3_NATIVE;
+}
+
+uint8_t zx201_t3_ranged(const struct fttr_ctx *ctx)
+{
+	const uint8_t t3 = zx201_t3_ranged_want(ctx);
+
+	/* hw DBA leaves FTTR_DBA_BURST_GAP (0x80) bytes between bursts */
+	return ctx->dba_hw && t3 > FTTR_T3_RANGED_MAX_HW ? (uint8_t)FTTR_T3_RANGED_MAX_HW : t3;
+}
+
+static void zx201_send_burst_length(struct fttr_ctx *ctx, uint8_t onu_id,
+				    uint8_t rate, uint8_t t3)
+{
+	const uint8_t pl[10] = {
+		rate == FTTR_RATE_SYM ? FTTR_SYM_T3_PRERANGED : zx201_t3_preranged(ctx), t3
+	};
 
 	zx201_send_ploamd_repeat(ctx, onu_id, 0x14U, pl, 3);
+}
+
+/* Upstream_Overhead and Extended_Burst_Length for symmetric slaves, as stock */
+static void zx201_send_sym_overhead(struct fttr_ctx *ctx)
+{
+	uint8_t uo[10];
+
+	zx201_upstream_overhead(ctx, uo);
+	zx201_send_ploamd_repeat(ctx, FTTR_SYM_DISC_ID, 0x01U, uo, 3);
+	zx201_send_burst_length(ctx, FTTR_SYM_DISC_ID, FTTR_RATE_SYM, FTTR_SYM_T3_RANGED);
 }
 
 /*
@@ -2594,6 +2942,15 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 		return false;
 	if (before <= FTTR_TUNE_MAX_ERRORS)
 		return true;
+	/* set[] moves the 2x sample phase; a 2.488G burst is not decimated. The
+	 * error count covers every ONU, so with such a slave online it says
+	 * nothing about a 1.244G one either. Not swept, and no relock.
+	 */
+	if (zx201_sym_online(ctx)) {
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s %u upstream errors with a 2.488G slave online, not tuned\n",
+			o->onu_id, o->sn, before);
+		return true;
+	}
 
 	ctx->drift_disturbed = true;
 	best = before;
@@ -2610,7 +2967,7 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 			continue;
 		o->t3_ranged = set[i].t3;
 		o->eqd_adj = set[i].adj;
-		zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
+		zx201_send_burst_length(ctx, o->onu_id, o->rate, o->t3_ranged);
 		zx201_send_ranging_time(ctx, o);
 		usleep(5000);
 		err = zx201_upstream_errors(ctx, FTTR_TUNE_SAMPLE_MS);
@@ -2626,7 +2983,7 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 	}
 	o->t3_ranged = t3;
 	o->eqd_adj = adj;
-	zx201_send_burst_length(ctx, o->onu_id, t3);
+	zx201_send_burst_length(ctx, o->onu_id, o->rate, t3);
 	zx201_send_ranging_time(ctx, o);
 	fprintf(stderr, "zte-fttrd: onu=%u SN=%s receiver tuned, errors %u -> %u (preamble %u, EqD +%u)\n",
 		o->onu_id, o->sn, before, best, t3, adj);
@@ -2678,7 +3035,8 @@ static bool zx201_other_onu_in_service(const struct fttr_ctx *ctx, const struct 
 /*
  * No setting is clean. Losing the downstream makes the ONU lock again, most
  * likely with a better phase. Allowed whenever no OTHER ONU is already healthy
- * (ONU_STATE_OMCI_SYNCED).
+ * (ONU_STATE_OMCI_SYNCED), and never with a 2.488G slave online: this is about
+ * the 2x sample phase of 1.244G bursts.
  * Uses non-blocking uloop timer (fttr_schedule_relight) instead of usleep().
  */
 static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
@@ -2689,9 +3047,10 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 	uint8_t max_relocks = bringup ? FTTR_MAX_RELOCKS_BRINGUP : FTTR_MAX_RELOCKS;
 	int online = zx201_online_count(ctx);
 
+	/* For the 2x sample phase of 1.244G bursts only */
 	if (online <= 0 || zx201_other_onu_in_service(ctx, o) ||
 	    (o->state == ONU_STATE_OMCI_SYNCED && online > 1) ||
-	    ctx->relocks >= max_relocks || ctx->relight_pending)
+	    zx201_sym_online(ctx) || ctx->relocks >= max_relocks || ctx->relight_pending)
 		return false;
 	/* In service, and alone only while another slave ranges again */
 	if (o->state == ONU_STATE_OMCI_SYNCED && ctx->rereg_mono > 0 &&
@@ -2735,8 +3094,11 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 }
 
 /*
- * URX onu_info word 0x0c, [31:16]=burst_detect [15:0]=burst_lost. It clears on
- * read, so every reader goes through here and leaves the count for the poll.
+ * URX onu_info word 0x0c, [31:16]=burst_detect [15:0]=burst_lost. Type 4 in
+ * g_ponmac_gpon_gurx_indir_urx_onu_info_burst_reg, the class of the drift
+ * counters, which clear on read. Every reader goes through here and leaves
+ * what it read for the poll, so none takes counts from another. Only with a
+ * proven indirect read path: a read that did not run returns stale data0.
  */
 static int zx201_onu_burst_read(struct fttr_ctx *ctx, struct fttr_onu *o, uint32_t *raw)
 {
@@ -2747,6 +3109,7 @@ static int zx201_onu_burst_read(struct fttr_ctx *ctx, struct fttr_onu *o, uint32
 	    zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BURST, &v) < 0)
 		return -EIO;
 	o->burst_det_pend += v >> 16;
+	o->burst_lost_pend += v & 0xffffU;
 	o->stats_burst_det += v >> 16;
 	o->stats_burst_lost += v & 0xffffU;
 	if (v >> 16)
@@ -2828,6 +3191,20 @@ int zx201_olt_onu_stats(struct fttr_ctx *ctx, unsigned int id,
 	o->stats_burst_lost = 0;
 	o->stats_bip = 0;
 
+	/* Last, and not worth the rest of the reply if it fails: that is cleared */
+	s.tcont_polled = ctx->dba_hw;
+	s.tcont_valid = !ctx->dba_hw || o->dba_ctr_valid;
+	if (ctx->dba_hw && s.tcont_valid) {
+		s.omcc_payload = o->dba_pl[0];
+		s.omcc_idle = o->dba_idle[0];
+	} else if (!ctx->dba_hw) {
+		const uint32_t a = (uint32_t)o->onu_id * 2U;
+
+		s.tcont_valid =
+			zx201_urx_read(ctx, ZX201_URX_MEM_TCONT_STAT, a, &s.omcc_payload) == 0 &&
+			zx201_urx_read(ctx, ZX201_URX_MEM_TCONT_STAT, a + 1U, &s.omcc_idle) == 0;
+	}
+
 	*stats = s;
 	return 0;
 }
@@ -2844,33 +3221,16 @@ static void zx201_onu_burst_reset(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->gasp_mono = 0;
 	o->offline_why = FTTR_OFFLINE_OTHER;
 	o->burst_valid = false;
+	o->burst_warned = false;
+	o->burst_kept = false;
 	o->burst_det_pend = 0;
+	o->burst_lost_pend = 0;
 	o->burst_det_delta = 0;
+	o->burst_lost_delta = 0;
 	o->burst_det_o5 = 0;
 	o->stats_burst_det = 0;
 	o->stats_burst_lost = 0;
 	o->stats_bip = 0;
-}
-
-/* Once per poll, before silent slaves are dropped and before zx201_dba_poll(),
- * whose watchdog uses the counts too
- */
-static void zx201_burst_tick(struct fttr_ctx *ctx)
-{
-	const int64_t mono_now = fttr_mono_sec();
-
-	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		struct fttr_onu *o = &ctx->onus[i];
-
-		if (!o->present || !o->online || o->blocked)
-			continue;
-		o->burst_valid = zx201_onu_burst_read(ctx, o, NULL) == 0;
-		o->burst_det_delta = o->burst_valid ? o->burst_det_pend : 0U;
-		o->burst_det_pend = 0;
-		o->burst_det_o5 += o->burst_det_delta;
-		if (o->burst_det_delta)
-			o->burst_seen_mono = mono_now;
-	}
 }
 
 /* Monitor mode: everything raw, for the live tests */
@@ -2929,7 +3289,10 @@ static void zx201_drift_onu(struct fttr_ctx *ctx, struct fttr_onu *o,
 	avg_n = tot ? (neg & 0xffffU) / tot : 0U;
 	o->drift_avg_pos = (uint16_t)avg_p;
 	o->drift_avg_neg = (uint16_t)avg_n;
-	if (mode != FTTR_DRIFT_ON || (!avg_p && !avg_n))
+	/* 2.488G: only measured. Whether these counters and the DOWi threshold
+	 * mean the same bits at that rate is not known, the EqD stays as ranged.
+	 */
+	if (mode != FTTR_DRIFT_ON || o->rate != FTTR_RATE_GPON || (!avg_p && !avg_n))
 		return;
 
 	if (avg_p >= lim && avg_n <= lim) {
@@ -3029,7 +3392,13 @@ void zx201_olt_relight_complete(struct fttr_ctx *ctx)
 	(void)zx201_olt_set_laser(ctx, true);
 }
 
-/* Every online ONU goes offline: the downstream is gone */
+/*
+ * The kernel switched the laser off behind our back: the lease ran out while
+ * this process was stopped or stuck, or another program switched the laser on
+ * and exited. The ONUs have lost the downstream, so drop them and switch the
+ * laser on again the way zx201_relock() does. zx201_olt_drop_onus() is the
+ * drop part alone, also used when a UX3326S I2C fault takes the laser off.
+ */
 void zx201_olt_drop_onus(struct fttr_ctx *ctx)
 {
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -3153,20 +3522,22 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now,
 			continue;
 		if (o->state == ONU_STATE_OMCI_SYNCED)
 			any_healthy = true;
-		else if (!relock_onu)
+		else if (!relock_onu && o->rate == FTTR_RATE_GPON)
 			relock_onu = o;
 	}
 	if (online == 1U && !relock_onu) {
 		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 			struct fttr_onu *o = &ctx->onus[i];
 
-			if (o->present && o->online && !o->blocked) {
+			if (o->present && o->online && !o->blocked &&
+			    o->rate == FTTR_RATE_GPON) {
 				relock_onu = o;
 				break;
 			}
 		}
 	}
-	const bool can_relock = relock_onu && (online == 1U || !any_healthy);
+	const bool can_relock = relock_onu && (online == 1U || !any_healthy) &&
+				!zx201_sym_online(ctx);
 
 	/* A native receiver has nothing to tune. A registration that came out
 	 * bad there has an error in most bursts until the slave registers
@@ -3232,13 +3603,19 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now,
  * numbers are modulo 16. Without Teqd the result wraps to almost 16 frames;
  * the ONU then answers nowhere near the slot the receiver listens to.
  */
-static uint32_t zx201_calc_eqd(uint32_t info3, uint32_t info4)
+static uint32_t zx201_calc_eqd(uint32_t info3, uint32_t info4, uint8_t rate)
 {
 	uint32_t exp_frm = info3 & 0x0fU;
 	uint32_t act_frm = (info3 >> 4) & 0x0fU;
 	uint32_t bit_shift = (info3 >> 13) & 0x07U;
 	uint32_t exp_start = (info4 >> 16) & 0xffffU;
 	uint32_t act_start = info4 & 0xffffU;
+
+	/* Convert both 2.488G start positions to the 1.244G bit units of EqD. */
+	if (rate == FTTR_RATE_SYM) {
+		exp_start >>= 1;
+		act_start >>= 1;
+	}
 
 	if (act_frm < exp_frm)
 		act_frm += 16U;
@@ -3268,7 +3645,11 @@ static int zx201_pop_ploamu(struct fttr_ctx *ctx, uint8_t *onu_id,
 	/* Pop FIFO entry (set_gurx_ploamu_state: write 1 to 0x03022c) */
 	(void)zx201_reg_write(ctx, ZX201_REG_UPPPFDTS, 1U);
 
-	/* Skip if hardware CRC error bit (upppfdt3 BIT9) is set */
+	/* Skip if hardware CRC error bit (upppfdt3 BIT9) is set; info3/info4
+	 * are still handed out for the debug log (never the data words)
+	 */
+	*info3 = i3;
+	*info4 = i4;
 	if (i3 & (1U << 9))
 		return -1;
 
@@ -3284,9 +3665,37 @@ static int zx201_pop_ploamu(struct fttr_ctx *ctx, uint8_t *onu_id,
 	data[7] = (uint8_t)((d2 >> 16) & 0xffU);
 	data[8] = (uint8_t)((d2 >> 8) & 0xffU);
 	data[9] = (uint8_t)(d2 & 0xffU);
-	*info3 = i3;
-	*info4 = i4;
 	return 1;
+}
+
+/* debug: the receiver's view of a PLOAMu that failed its CRC */
+static void zx201_log_garbled(uint32_t i3, uint32_t i4)
+{
+	fprintf(stderr, "zte-fttrd: PLOAMu garbled info3=0x%08x info4=0x%08x (onu=%u bit_shift=%u sn=%u rg=%u frm exp=%u act=%u, start exp=%u act=%u)\n",
+		i3, i4, (i3 >> 16) & 0xffU, (i3 >> 13) & 0x7U, (i3 >> 10) & 1U,
+		(i3 >> 8) & 1U, i3 & 0xfU, (i3 >> 4) & 0xfU, i4 >> 16, i4 & 0xffffU);
+}
+
+/*
+ * Password PLOAMu (G.984.3 9.2.4.2) after uci request_password: the last
+ * reply is kept as received (ubus status) and logged once per request, as
+ * text (leading printable part) and as hex.
+ */
+static void zx201_password_reply(struct fttr_onu *o, const uint8_t data[10])
+{
+	char text[11], hex[21];
+
+	if (o->pw_replies < UINT32_MAX)
+		o->pw_replies++;
+	memcpy(o->pw, data, sizeof(o->pw));
+	o->pw_got = true;
+	if (!o->pw_req_mono || o->pw_logged)
+		return;
+	fttr_printable_part(data, 10U, text);
+	fttr_hex(data, 10U, hex);
+	o->pw_logged = true;
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s Password reply %llds after Request_Password: \"%s\" (hex %s)\n",
+		o->onu_id, o->sn, (long long)(fttr_mono_sec() - o->pw_req_mono), text, hex);
 }
 
 /* *garbled: number of messages that arrived with a CRC error */
@@ -3295,6 +3704,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 {
 	uint8_t onu_id = 0, msg_id = 0, data[10];
 	uint32_t info3 = 0, info4 = 0;
+	unsigned int bad = 0;
 	bool got_any = false;
 	int64_t mono_now = fttr_mono_sec();
 
@@ -3305,6 +3715,8 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			break;
 		if (prc < 0) {
 			(*garbled)++;
+			if (ctx->cfg.debug && bad++ < FTTR_DEBUG_GARBLED_MAX)
+				zx201_log_garbled(info3, info4);
 			continue;
 		}
 		got_any = true;
@@ -3325,6 +3737,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			/* Repeated answers to the same SN_Request need one Assign_ONU-ID */
 			if (o->state == ONU_STATE_O4_RANGING && o->assign_mono == mono_now)
 				continue;
+
 			/* Restarted before it was missed: its old grants would
 			 * collide with the ranging window.
 			 */
@@ -3334,6 +3747,19 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			}
 			o->assign_mono = mono_now;
 			o->state = ONU_STATE_O4_RANGING;
+			/* The rate is the one of the window it answered. A start
+			 * past the end of a 1.244G frame is on the half-unit
+			 * grid of a 2.488G burst.
+			 */
+			o->rate = ctx->sym && (ctx->qwin_rate == FTTR_RATE_SYM ||
+					       (info4 >> 16) >= FTTR_FRAME_BYTES) ?
+				  FTTR_RATE_SYM : FTTR_RATE_GPON;
+			if (o->rate == FTTR_RATE_SYM) {
+				ctx->sym_sn++;
+				zx201_send_sym_overhead(ctx);
+				fprintf(stderr, "zte-fttrd: SN=%s answers at 2.488G (info3=0x%08x info4=0x%08x)\n",
+					o->sn, info3, info4);
+			}
 			/* Send ITU-T G.984.3 Assign_ONU-ID (msg_id=0x03) 3x */
 			uint8_t assign_pl[10];
 			assign_pl[0] = o->onu_id;
@@ -3342,8 +3768,9 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			zx201_send_ploamd_repeat(ctx, 0xffU, 0x03U, assign_pl, 3);
 			/* Enable default Alloc-ID (= onu_id) in GURX T-CONT table */
 			(void)zx201_set_tcont_entry(ctx, o->onu_id, o->onu_id, true);
-			fprintf(stderr, "zte-fttrd: O3->O4 discovered SN=%s -> Assign_ONU-ID=%u\n",
-				o->sn, o->onu_id);
+			fprintf(stderr, "zte-fttrd: O3->O4 discovered SN=%s %s (info3=0x%08x info4=0x%08x) -> Assign_ONU-ID=%u\n",
+				o->sn, o->rate == FTTR_RATE_SYM ? "2.488G" : "1.244G",
+				info3, info4, o->onu_id);
 		} else if (msg_id == 0x01U && is_rg && onu_id < FTTR_MAX_ONUS) {
 			/* O4->O5: Ranging response received -> compute EqD & activate ONU */
 			struct fttr_onu *o = &ctx->onus[onu_id];
@@ -3355,9 +3782,10 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 				continue;
 			}
 
-			uint32_t eqd = zx201_calc_eqd(info3, info4);
+			uint32_t eqd = zx201_calc_eqd(info3, info4, o->rate);
 			o->eqd_bits = eqd;
-			o->distance_m = (eqd < FTTR_EQD_AT_ZERO_M) ?
+			/* The zero point is known for 1.244G only */
+			o->distance_m = (eqd < FTTR_EQD_AT_ZERO_M && o->rate == FTTR_RATE_GPON) ?
 					((double)(FTTR_EQD_AT_ZERO_M - eqd) * 0.0804) : 0.0;
 			o->last_seen_mono = mono_now;
 			/* First slave of a fresh link-up, not a relocked one
@@ -3383,8 +3811,10 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->state = ONU_STATE_O5_OPERATION;
 
 			/* 1. Extended_Burst_Length (0x14) and Ranging_Time (0x04) */
-			o->eqd_adj = ctx->urx_2x ? FTTR_EQD_ADJ_2X : 0U;
-			o->t3_ranged = zx201_t3_default(ctx, true);
+			o->eqd_adj = (ctx->urx_2x && o->rate == FTTR_RATE_GPON) ?
+				     FTTR_EQD_ADJ_2X : 0U;
+			o->t3_ranged = o->rate == FTTR_RATE_SYM ?
+				       FTTR_SYM_T3_RANGED : zx201_t3_ranged(ctx);
 			o->drift_net = 0;
 			o->drift_steps = 0;
 			o->drift_no_dowi = 0;
@@ -3393,7 +3823,20 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->drift_capped = false;
 			zx201_onu_burst_reset(ctx, o);
 			o->burst_seen_mono = mono_now;
-			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
+			/* Kept across registrations of the same SN: one that
+			 * answered OMCI before gets FTTR_KEEPALIVE_OMCI_SEC from
+			 * here, so a hung slave that ranges again after being
+			 * dropped is not held by its bursts for good
+			 */
+			if (o->omci_rx_mono > 0)
+				o->omci_rx_mono = mono_now;
+			o->pw_req_mono = 0;
+			o->pw_logged = false;
+			o->alloc_ack = FTTR_ALLOC_ACK_NONE;
+			o->alloc_held = false;
+			o->ptid_sent = false;
+			o->ptid_ack = false;
+			zx201_send_burst_length(ctx, o->onu_id, o->rate, o->t3_ranged);
 			zx201_send_ranging_time(ctx, o);
 
 			/* LOID authentication: a fresh start for every ranging.
@@ -3403,7 +3846,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			 * it has passed.
 			 */
 			fttr_onu_auth_reset(ctx, o);
-			omci_olt_onu_forget(o);
+			omci_olt_onu_forget(ctx, o);
 			bool svc = fttr_onu_service_open(ctx, o);
 
 			/* 2. Configure_Port-ID (msg_id=0x0e): activate OMCC GEM = onu_id */
@@ -3415,7 +3858,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 
 			/* 3. Assign_Alloc-ID (msg_id=0x0a): Data T-CONT = 0x100 + onu_id */
 			if (svc)
-				zx201_send_assign_alloc(ctx, o);
+				zx201_open_data_alloc(ctx, o);
 
 			/* 4. Configure ZX279201 GURX Alloc-ID & URSM GEM destinations */
 			(void)zx201_set_tcont_entry(ctx, o->onu_id, o->onu_id, true);
@@ -3434,6 +3877,15 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 					return true;
 				}
 			}
+			/* Optional for the OLT (G.984.3 9.2.1); stock sends it
+			 * after ranging. The reply is logged and kept.
+			 */
+			if (ctx->cfg.request_password) {
+				static const uint8_t none[10];
+
+				zx201_send_ploamd_repeat(ctx, o->onu_id, 0x09U, none, 1);
+				o->pw_req_mono = mono_now;
+			}
 			ctx->bip_watch_valid = false;
 			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
@@ -3445,9 +3897,16 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			else
 				omci_olt_auth_start(ctx, o);
 			*mask_changed = true;
-			fprintf(stderr, "zte-fttrd: O4->O5 ONLINE onu=%u SN=%s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
-				o->onu_id, o->sn, eqd, o->distance_m,
-				o->omci_gem, o->data_gem);
+			fprintf(stderr, "zte-fttrd: O4->O5 ONLINE onu=%u SN=%s %s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
+				o->onu_id, o->sn, o->rate == FTTR_RATE_SYM ? "2.488G" : "1.244G",
+				eqd, o->distance_m, o->omci_gem, o->data_gem);
+			if (o->rate == FTTR_RATE_SYM)
+				fprintf(stderr, "zte-fttrd: onu=%u ranging info3=0x%08x info4=0x%08x\n",
+					o->onu_id, info3, info4);
+		} else if (msg_id == 0x02U && onu_id < FTTR_MAX_ONUS && ctx->onus[onu_id].present) {
+			/* Password, the answer to Request_Password */
+			ctx->onus[onu_id].last_seen_mono = mono_now;
+			zx201_password_reply(&ctx->onus[onu_id], data);
 		} else if (msg_id == 0x03U && onu_id < FTTR_MAX_ONUS && ctx->onus[onu_id].present) {
 			/* Dying_Gasp: its last words, not a keepalive. With
 			 * dyinggasp_hardware it comes as a bit of ZX201_REG_URX_GASP.
@@ -3456,8 +3915,14 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 		} else if (onu_id < FTTR_MAX_ONUS && ctx->onus[onu_id].present) {
 			/* Keepalive PLOAMu from active ONU (e.g. Acknowledge 0x09, REI 0x08) */
 			ctx->onus[onu_id].last_seen_mono = mono_now;
+			if (msg_id == 0x09U)
+				zx201_ploam_ack(&ctx->onus[onu_id], data);
 		}
 	}
+	fttr_secure_zero(data, sizeof(data));
+	if (bad > FTTR_DEBUG_GARBLED_MAX)
+		fprintf(stderr, "zte-fttrd: PLOAMu garbled: %u more not shown\n",
+			bad - FTTR_DEBUG_GARBLED_MAX);
 	return got_any;
 }
 
@@ -3476,7 +3941,7 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->offline_why = FTTR_OFFLINE_OTHER;
 	o->online_since_mono = 0;
 	fttr_onu_auth_reset(ctx, o);
-	omci_olt_onu_forget(o);
+	omci_olt_onu_forget(ctx, o);
 	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 	(void)zx201_set_gem_dest(ctx, o->omci_gem, 0U);
 	(void)zx201_set_gem_dest(ctx, o->data_gem, 0U);
@@ -3484,17 +3949,24 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	zx201_dba_rebuild_steady_map(ctx);
 }
 
+/* The alarm word said that its light is gone, or its bursts were counted in this
+ * O5 and have stopped
+ */
+static bool zx201_onu_dark(const struct fttr_onu *o)
+{
+	return o->los_scans >= FTTR_LOS_SCANS ||
+	       (o->burst_valid && o->burst_det_o5 &&
+		fttr_mono_sec() - o->burst_seen_mono >= FTTR_DARK_SEC);
+}
+
 /*
  * Offline because it answers no more. That alone does not mean that its light
- * is gone, the slave may hang: the reason is only given after the alarm word
- * said so, or when bursts were counted in this O5 and have stopped.
+ * is gone, the slave may hang: the reason is only given when it is dark.
  */
 static void zx201_onu_silent(struct fttr_ctx *ctx, struct fttr_onu *o)
 {
 	const bool gasp = o->gasp_mono && o->last_seen_mono <= o->gasp_mono + FTTR_GASP_SEC;
-	const bool dark = o->los_scans >= FTTR_LOS_SCANS ||
-			  (o->burst_valid && o->burst_det_o5 &&
-			   fttr_mono_sec() - o->burst_seen_mono >= FTTR_DARK_SEC);
+	const bool dark = zx201_onu_dark(o);
 
 	zx201_onu_offline(ctx, o);
 	if (dark)
@@ -3514,13 +3986,14 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		const struct fttr_onu *o = &ctx->onus[i];
 
-		if (!o->online)
+		/* Symmetric slaves have their own overhead */
+		if (!o->online || o->rate != FTTR_RATE_GPON)
 			continue;
 		if (t3 && o->t3_ranged != t3)
 			*mixed = true;
 		t3 = o->t3_ranged;
 	}
-	return t3 ? t3 : zx201_t3_default(ctx, true);
+	return t3 ? t3 : zx201_t3_ranged(ctx);
 }
 
 /* Worktype 0: G.984 ONUs (UO/EBL to 0xff, SN grant Alloc-ID 0xfe) */
@@ -3533,12 +4006,12 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 
 	zx201_upstream_overhead(ctx, overhead);
 	zx201_send_ploamd_repeat(ctx, 0xffU, 0x01U, overhead, 3);
-	zx201_send_burst_length(ctx, 0xffU, t3);
+	zx201_send_burst_length(ctx, 0xffU, FTTR_RATE_GPON, t3);
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		const struct fttr_onu *o = &ctx->onus[i];
 
-		if (o->online && o->t3_ranged != t3)
-			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
+		if (o->online && (o->t3_ranged != t3 || o->rate != FTTR_RATE_GPON))
+			zx201_send_burst_length(ctx, o->onu_id, o->rate, o->t3_ranged);
 	}
 	/* The second reset lead is for an ONU that does not get through */
 	int tries = *garbled ? 6 : zx201_online_count(ctx) ? 1 : 2;
@@ -3549,7 +4022,7 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 				       zx201_reg_read(ctx, ZX201_REG_PLOAMU_ERR, &err0) == 0;
 
 		*garbled = 0;
-		zx201_dba_open_quiet_window(ctx, 0x00feU, true, n & 1);
+		zx201_dba_open_quiet_window(ctx, 0x00feU, true, n & 1, FTTR_RATE_GPON);
 		if (zx201_drain_ploamu(ctx, mask_changed, garbled)) {
 			*active = true;
 			*decoded = true;
@@ -3566,6 +4039,46 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 		*round_garbled += *garbled;
 		if (*garbled)
 			tries = 6;
+		for (int i = 0; i < FTTR_MAX_ONUS; i++)
+			*has_ranging |= ctx->onus[i].present &&
+					ctx->onus[i].state == ONU_STATE_O4_RANGING;
+	}
+}
+
+/*
+ * Symmetric slaves (UO/EBL to 0xfe, SN grant Alloc-ID 0xff). Stock alternates
+ * the two kinds; here this one follows every 1.244G round, so the discovery of
+ * those keeps its pace.
+ */
+static void zx201_discover_sym(struct fttr_ctx *ctx, bool *mask_changed,
+			       bool *active, bool *has_ranging, bool *decoded)
+{
+	const int tries = zx201_online_count(ctx) ? 1 : 2;
+
+	zx201_send_sym_overhead(ctx);
+	for (int n = 0; n < tries && !*has_ranging && !ctx->relight_pending; n++) {
+		uint32_t err0 = 0, err1 = 0;
+		unsigned int garbled = 0;
+		const bool have_err0 = zx201_reg_read(ctx, ZX201_REG_PLOAMU_ERR, &err0) == 0;
+
+		ctx->sym_windows++;
+		zx201_dba_open_quiet_window(ctx, FTTR_SYM_SN_ALLOC, true, false,
+					    FTTR_RATE_SYM);
+		if (zx201_drain_ploamu(ctx, mask_changed, &garbled)) {
+			*active = true;
+			*decoded = true;
+		}
+		/* Only counted: the laser restart is for 1.244G slaves */
+		if (have_err0 &&
+		    zx201_reg_read(ctx, ZX201_REG_PLOAMU_ERR, &err1) == 0)
+			garbled = (err1 - err0) & 0xffffU;
+		if (garbled && !ctx->sym_garbled)
+			fprintf(stderr, "zte-fttrd: garbled answers in the 2.488G window (%u), see sym_garbled in the status\n",
+				garbled);
+		ctx->sym_garbled += garbled;
+		if (ctx->relight_pending)
+			break;
+		zx201_dba_rebuild_steady_map(ctx);
 		for (int i = 0; i < FTTR_MAX_ONUS; i++)
 			*has_ranging |= ctx->onus[i].present &&
 					ctx->onus[i].state == ONU_STATE_O4_RANGING;
@@ -3645,6 +4158,121 @@ static void zx201_garbled_relight(struct fttr_ctx *ctx, unsigned int garbled,
 	(void)zx201_olt_set_laser(ctx, false);
 	ctx->relight_pending = true;
 	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
+}
+
+/*
+ * Bursts counted for an ONU in O5 since the last poll. Warns once when a
+ * 1.244G ONU has none for FTTR_O5_NOBURST_WARN_SEC. On a native 1.244G receiver it then
+ * deactivates the ONU after FTTR_O5_NOBURST_DEACT_SEC, so it registers again
+ * sooner, but only if nothing else came from it either (no PLOAMu, no OMCI):
+ * a counter that does not work on some chip cannot drop a working slave.
+ * Returns true if the ONU was taken offline.
+ */
+static bool zx201_onu_burst_tick(struct fttr_ctx *ctx, struct fttr_onu *o,
+				 int64_t mono_now)
+{
+	const int64_t idle = mono_now - o->burst_seen_mono;
+	/* A slave that never gets through cycles every ~15 s: the long lines
+	 * for the first rounds of such a streak, then every 20th (all of them
+	 * in debug mode). A counted burst ends the streak.
+	 */
+	const bool quiet = !ctx->cfg.debug && o->burst_deact_streak >= 5U &&
+			   o->burst_deact_streak % 20U != 0U;
+	char sum[256];
+
+	o->burst_valid = zx201_onu_burst_read(ctx, o, NULL) == 0;
+	if (!o->burst_valid)
+		return false;
+	o->burst_det_delta = o->burst_det_pend;
+	o->burst_lost_delta = o->burst_lost_pend;
+	o->burst_det_pend = 0;
+	o->burst_lost_pend = 0;
+	o->burst_det_o5 += o->burst_det_delta;
+
+	if (o->burst_det_delta) {
+		if (o->burst_warned)
+			fprintf(stderr, "zte-fttrd: onu=%u bursts counted again after %llds (%u)\n",
+				o->onu_id, (long long)idle, o->burst_det_delta);
+		o->burst_warned = false;
+		o->burst_deact_streak = 0;
+		o->burst_seen_mono = mono_now;
+		return false;
+	}
+
+	/* Counting was only checked for 1.244G bursts: at 2.488G (sym) a
+	 * counter that never moves would warn on every O5
+	 */
+	if (idle < FTTR_O5_NOBURST_WARN_SEC || o->rate != FTTR_RATE_GPON)
+		return false;
+	if (!o->burst_warned) {
+		o->burst_warned = true;
+		if (quiet)
+			goto warned;
+		zx201_urx_counters_summary(ctx, sum, sizeof(sum));
+		fprintf(stderr, "zte-fttrd: WARNING onu=%u in O5 for %llds but the receiver counted %s burst from it (burst_detect did not grow, %u lost; %s receiver). %s\n",
+			o->onu_id, (long long)idle, o->burst_det_o5 ? "no further" : "no",
+			o->burst_lost_delta, ctx->urx_2x ? "2x" : "native 1.244G", sum);
+	}
+warned:
+	if (ctx->urx_2x || !ctx->cfg.o5_burst_watchdog || o->rate != FTTR_RATE_GPON ||
+	    idle < FTTR_O5_NOBURST_DEACT_SEC ||
+	    mono_now - o->last_seen_mono < FTTR_O5_NOBURST_DEACT_SEC)
+		return false;
+
+	if (o->burst_deacts < UINT32_MAX)
+		o->burst_deacts++;
+	if (o->burst_deact_streak < UINT32_MAX)
+		o->burst_deact_streak++;
+	fttr_loid_released(ctx, o);
+	if (quiet) {
+		fprintf(stderr, "zte-fttrd: onu=%u silent for %llds in O5, deactivated early (%u in a row)\n",
+			o->onu_id, (long long)idle, o->burst_deact_streak);
+		zx201_onu_silent(ctx, o);
+		return true;
+	}
+	/* Hints only: the counters cover every burst, quiet windows included */
+	zx201_urx_counters_summary(ctx, sum, sizeof(sum));
+	fprintf(stderr, "zte-fttrd: onu=%u no burst, PLOAMu or OMCI for %llds in O5, deactivating it early (%s). %s\n",
+		o->onu_id, (long long)idle,
+		!ctx->urx_ctr_valid ? "no counter reading" :
+		ctx->urx_ctr_delta[URXC_ED] && !ctx->urx_ctr_delta[URXC_SYNC] ?
+		"energy detected without delimiter sync: receiver setup or optical level" :
+		!ctx->urx_ctr_delta[URXC_ED] ?
+		"no energy detected: the ONU may not be in O5 or not sending" :
+		"delimiters found, none for this ONU-ID: check EqD",
+		sum);
+	zx201_onu_silent(ctx, o);
+	return true;
+}
+
+/*
+ * uci keepalive_by_burst: an ONU with no PLOAMu or OMCI for FTTR_ONU_STALE_SEC
+ * stays online while the receiver still counts its bursts (last_seen_mono
+ * itself only ever means PLOAMu or OMCI). Fallback for a slave that hangs but
+ * keeps sending: once this SN has answered OMCI (in any registration since it
+ * took the slot), FTTR_KEEPALIVE_OMCI_SEC without an answer in the current O5
+ * ends it. One that never answered OMCI (its OMCC does not reach this daemon)
+ * is held for as long as it sends bursts.
+ */
+static bool zx201_burst_keepalive(struct fttr_ctx *ctx, struct fttr_onu *o,
+				  int64_t mono_now)
+{
+	if (!ctx->cfg.keepalive_by_burst || !o->burst_valid ||
+	    mono_now - o->burst_seen_mono > FTTR_ONU_STALE_SEC)
+		return false;
+	if (o->omci_rx_mono > 0 &&
+	    mono_now - o->omci_rx_mono > FTTR_KEEPALIVE_OMCI_SEC) {
+		fprintf(stderr, "zte-fttrd: onu=%u still sends bursts but has not answered OMCI for %llds, keepalive_by_burst no longer holds it\n",
+			o->onu_id, (long long)(mono_now - o->omci_rx_mono));
+		return false;
+	}
+	if (!o->burst_kept) {
+		o->burst_kept = true;
+		fprintf(stderr, "zte-fttrd: onu=%u no PLOAMu or OMCI for %llds, held online by its bursts (keepalive_by_burst%s)\n",
+			o->onu_id, (long long)(mono_now - o->last_seen_mono),
+			o->omci_rx_mono ? "" : ", never answered OMCI");
+	}
+	return true;
 }
 
 /*
@@ -3759,9 +4387,13 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 
 	ctx->poll_tick++;
 
-	/* 1. Drain any pending upstream PLOAMu messages first */
+	/* 1. Drain any pending upstream PLOAMu messages first. A late answer
+	 *    counts as 1.244G; a 2.488G one still shows by its burst start.
+	 */
+	ctx->qwin_rate = FTTR_RATE_GPON;
 	if (zx201_drain_ploamu(ctx, &mask_changed, &garbled))
 		active = true;
+	zx201_ploam_ack_tick(ctx);
 
 	/* 2. Process any ONUs waiting in O4 (Ranging) */
 	bool has_ranging = false;
@@ -3780,7 +4412,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		has_ranging = true;
 		active = true;
 		for (int n = 0; n < 2 && o->state == ONU_STATE_O4_RANGING && !ctx->relight_pending; n++) {
-			zx201_dba_open_quiet_window(ctx, o->onu_id, false, n & 1);
+			zx201_dba_open_quiet_window(ctx, o->onu_id, false, n & 1, o->rate);
 			(void)zx201_drain_ploamu(ctx, &mask_changed, &garbled);
 			if (ctx->relight_pending)
 				break;
@@ -3803,6 +4435,9 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		zx201_repeat_enable_sn(ctx);
 		zx201_discover_gpon(ctx, t3, &garbled, &mask_changed, &active,
 				    &has_ranging, &round_garbled, &decoded);
+		if (ctx->sym && !has_ranging && !ctx->relight_pending)
+			zx201_discover_sym(ctx, &mask_changed, &active,
+					   &has_ranging, &decoded);
 		zx201_garbled_relight(ctx, round_garbled, decoded, has_ranging);
 	}
 
@@ -3811,15 +4446,30 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 	    (ploam_cnt & 0xffffU) > 0)
 		active = true;
 
-	zx201_burst_tick(ctx);
+	/* 5. Global URX counters (read only), for ubus status and the logs */
+	zx201_urx_counters_update(ctx);
+	if (ctx->cfg.debug && ctx->urx_ctr_valid && zx201_online_count(ctx)) {
+		char sum[256];
 
-	/* 5. Age out silent ONUs using monotonic clock & sample live burst RSSI */
+		zx201_urx_counters_summary(ctx, sum, sizeof(sum));
+		fprintf(stderr, "zte-fttrd: %s\n", sum);
+	}
+
+	/* 6. Age out silent ONUs using monotonic clock & sample live burst RSSI */
 	for (int i = 0; i < FTTR_MAX_ONUS && !ctx->relight_pending; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
 		if (!o->present || !o->online)
 			continue;
+		/* Bursts counted for it: warning, watchdog (keepalive_by_burst below) */
+		if (zx201_onu_burst_tick(ctx, o, mono_now)) {
+			mask_changed = true;
+			continue;
+		}
+		if (mono_now - o->last_seen_mono <= FTTR_ONU_STALE_SEC)
+			o->burst_kept = false;
 		if (o->last_seen_mono > 0 &&
-		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC) {
+		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC &&
+		    !zx201_burst_keepalive(ctx, o, mono_now)) {
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s silent for %llds, offline\n",
 				o->onu_id, o->sn, (long long)FTTR_ONU_STALE_SEC);
 			fttr_loid_released(ctx, o);
@@ -3844,13 +4494,14 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		 * with its OMCI stack wedged in O5, even though its PON
 		 * ranging still answers. With no other slave in service,
 		 * bounce the laser as a daemon restart does so both sides
-		 * start OMCI from scratch; zx201_relock() backs off.
+		 * start OMCI from scratch; zx201_relock() backs off. Not for
+		 * one whose light is gone: that one goes offline above.
 		 */
 		if (o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
 		    fttr_onu_service_open(ctx, o) &&
 		    o->omci_timeouts >= FTTR_REREG_TIMEOUTS &&
 		    o->omci_relocks < FTTR_MAX_RELOCKS &&
-		    !zx201_other_onu_in_service(ctx, o) &&
+		    !zx201_onu_dark(o) && !zx201_other_onu_in_service(ctx, o) &&
 		    zx201_relock(ctx, o, mono_now, true)) {
 			o->omci_relocks++;
 			mask_changed = true;
@@ -3862,6 +4513,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 				      0xc100002bU | ((uint32_t)o->onu_id << 8));
 		usleep(1000);
 		o->olt_rx_dbm = ux3326_sample_burst_rssi_dbm(ctx);
+		o->olt_rx_valid = o->olt_rx_dbm > -39.5; /* -40 if unavailable */
 		/* Each attempt starts with a MIB Reset, so back off and give up.
 		 * Never for a slave that has not passed LOID authentication:
 		 * that one is asked again on its own timer.
@@ -3901,7 +4553,7 @@ void zx201_olt_open_service(struct fttr_ctx *ctx, struct fttr_onu *o)
 {
 	if (!fttr_onu_service_open(ctx, o))
 		return;
-	zx201_send_assign_alloc(ctx, o);
+	zx201_open_data_alloc(ctx, o);
 	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, true);
 	zx201_set_service_gems(ctx, o, true);
 	zx201_dba_rebuild_steady_map(ctx);
@@ -3993,7 +4645,7 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 		o->online = false;
 		o->online_since_mono = 0;
 		o->state = ONU_STATE_ROGUE_ISOLATED;
-		omci_olt_onu_forget(o);
+		omci_olt_onu_forget(ctx, o);
 		fttr_flush_onu_datapath(onu_id);
 	} else {
 		o->state = ONU_STATE_OFFLINE;
@@ -4015,7 +4667,7 @@ int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id)
 	ctx->onus[onu_id].online = false;
 	ctx->onus[onu_id].online_since_mono = 0;
 	ctx->onus[onu_id].state = ONU_STATE_OFFLINE;
-	omci_olt_onu_forget(&ctx->onus[onu_id]);
+	omci_olt_onu_forget(ctx, &ctx->onus[onu_id]);
 	fttr_flush_onu_datapath(onu_id);
 	(void)zx201_dba_sync(ctx);
 	fttr_sync_datapath_sysfs(ctx, false);

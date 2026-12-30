@@ -1661,7 +1661,7 @@ static void fpga132_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->offline_why = FTTR_OFFLINE_OTHER;
 	o->online_since_mono = 0;
 	fttr_onu_auth_reset(ctx, o);
-	omci_olt_onu_forget(o);
+	omci_olt_onu_forget(ctx, o);
 	(void)fpga132_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 	(void)fpga132_set_gem_dest(ctx, o->omci_gem, 0U);
 	(void)fpga132_set_gem_dest(ctx, o->data_gem, 0U);
@@ -1869,7 +1869,7 @@ static bool fpga132_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed)
 			fpga132_send_ranging_time(ctx, o);
 
 			fttr_onu_auth_reset(ctx, o);
-			omci_olt_onu_forget(o);
+			omci_olt_onu_forget(ctx, o);
 			svc = fttr_onu_service_open(ctx, o);
 
 			cp_pl[0] = 0x01U;
@@ -2075,10 +2075,13 @@ bool fpga132_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			mask_changed = true;
 			continue;
 		}
-		(void)fpga132_reg_write(ctx, FPGA132_REG_RSSI_TRIG,
-					0xc100002bU | ((uint32_t)o->onu_id << 8));
-		usleep(1000);
-		o->olt_rx_dbm = ux3326_sample_burst_rssi_dbm(ctx);
+		o->olt_rx_valid = false;
+		if (!fpga132_reg_write(ctx, FPGA132_REG_RSSI_TRIG,
+				       0xc100002bU | ((uint32_t)o->onu_id << 8))) {
+			usleep(1000);
+			o->olt_rx_dbm = ux3326_sample_burst_rssi_dbm(ctx);
+			o->olt_rx_valid = o->olt_rx_dbm > -39.5; /* -40 if unavailable */
+		}
 
 		if (o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
 		    fttr_onu_service_open(ctx, o) &&
@@ -2432,7 +2435,7 @@ int fpga132_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 		(void)fpga132_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 		(void)fpga132_set_gem_dest(ctx, o->omci_gem, 0U);
 		(void)fpga132_set_gem_dest(ctx, o->data_gem, 0U);
-		omci_olt_onu_forget(o);
+		omci_olt_onu_forget(ctx, o);
 		fttr_flush_onu_datapath(onu_id);
 	} else {
 		o->state = ONU_STATE_OFFLINE;
@@ -2459,7 +2462,7 @@ int fpga132_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id)
 	(void)fpga132_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 	(void)fpga132_set_gem_dest(ctx, o->omci_gem, 0U);
 	(void)fpga132_set_gem_dest(ctx, o->data_gem, 0U);
-	omci_olt_onu_forget(o);
+	omci_olt_onu_forget(ctx, o);
 	fttr_flush_onu_datapath(onu_id);
 	fpga132_dba_rebuild_steady_map(ctx);
 	fttr_sync_datapath_sysfs(ctx, false);

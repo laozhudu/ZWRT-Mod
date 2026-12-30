@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Host test: temperature compensation and static registers of the UX3326.
- * Runs ux3326.c against a model of the chip, with its own clock:
+ * Host test: temperature compensation, static registers and the older
+ * calibration file of the UX3326. Runs ux3326.c against a model of its
+ * registers, with its own clock:
  *   cc -std=gnu11 -Wall -Wextra -I../src test_ux3326.c
  */
 #include <assert.h>

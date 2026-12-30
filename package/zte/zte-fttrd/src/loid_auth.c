@@ -239,7 +239,7 @@ bool fttr_loid_parse_set(const uint8_t c[32])
 }
 
 /* Leading printable ASCII of raw[0..n), NUL terminated; out has n + 1 bytes */
-static void fttr_printable_part(const uint8_t *raw, unsigned int n, char *out)
+void fttr_printable_part(const uint8_t *raw, unsigned int n, char *out)
 {
 	unsigned int end = 0;
 
@@ -248,6 +248,18 @@ static void fttr_printable_part(const uint8_t *raw, unsigned int n, char *out)
 		end++;
 	}
 	out[end] = '\0';
+}
+
+/* Lower case hex of raw[0..n); out has 2 * n + 1 bytes */
+void fttr_hex(const uint8_t *raw, unsigned int n, char *out)
+{
+	static const char digits[] = "0123456789abcdef";
+
+	for (unsigned int i = 0; i < n; i++) {
+		out[2U * i] = digits[raw[i] >> 4];
+		out[2U * i + 1U] = digits[raw[i] & 0x0fU];
+	}
+	out[2U * n] = '\0';
 }
 
 /*
@@ -327,6 +339,7 @@ void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->auth_me = FTTR_LOID_ME_AUTO;
 	o->auth_try_me = FTTR_LOID_ME_AUTO;
 	o->auth_unsupp = 0U;
+	o->auth_lost = false;
 	o->auth_set_val = 0U;
 	o->auth_loid_ok = false;
 	o->auth_pw_ok = false;
@@ -343,6 +356,7 @@ void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->prov_phase = 0U;	/* OMCI_PROV_IDLE */
 	o->prov_step = 0U;
 	o->prov_resends = 0U;
+	o->prov_sent = 0U;
 }
 
 /*

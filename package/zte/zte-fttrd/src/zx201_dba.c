@@ -2,7 +2,7 @@
 /*
  * Hardware SR-DBA T-CONT table for the ZX201 mini-OLT, as the stock
  * G7615AV5 xpondrv (V3.0.6P3N3) builds it. No I/O: zx201_olt.c writes the
- * result.
+ * result, and the host tests check it on their own.
  *
  * tcont_cfg_ram (reg id 0x9f7, 7 words, one entry per Alloc-ID):
  *   fix[19:0] ass[39:20] bmax[59:40] pls[60] dbru[62:61] ploam_en[63]
@@ -41,7 +41,7 @@
 #define F_NEW_WEIGHT	182, 173
 #define F_NEW_CLASS	185, 183
 
-static void dba_field_set(uint32_t w[FTTR_DBA_WORDS], unsigned int hi, unsigned int lo, uint32_t v)
+void fttr_dba_field_set(uint32_t w[FTTR_DBA_WORDS], unsigned int hi, unsigned int lo, uint32_t v)
 {
 	for (unsigned int b = lo; b <= hi && b < FTTR_DBA_WORDS * 32U; b++) {
 		const uint32_t m = 1U << (b & 31U);
@@ -53,8 +53,19 @@ static void dba_field_set(uint32_t w[FTTR_DBA_WORDS], unsigned int hi, unsigned 
 	}
 }
 
+uint32_t fttr_dba_field_get(const uint32_t w[FTTR_DBA_WORDS], unsigned int hi, unsigned int lo)
+{
+	uint32_t v = 0;
+
+	for (unsigned int b = hi + 1U; b-- > lo;) {
+		if (b < FTTR_DBA_WORDS * 32U)
+			v = (v << 1) | ((w[b >> 5] >> (b & 31U)) & 1U);
+	}
+	return v;
+}
+
 /* B/s to table units; a value that is not 0 is at least min_access_len_g */
-static uint32_t dba_units(uint64_t bytes_per_sec, uint8_t rate)
+uint32_t fttr_dba_units(uint64_t bytes_per_sec, uint8_t rate)
 {
 	const uint64_t unit = (uint64_t)FTTR_DBA_UNIT_BPS * (rate == FTTR_RATE_SYM ? 2U : 1U);
 	uint64_t u;
@@ -71,9 +82,9 @@ static uint32_t dba_units(uint64_t bytes_per_sec, uint8_t rate)
 
 static void dba_common(struct fttr_dba_entry *e, uint8_t rate)
 {
-	dba_field_set(e->w, F_DBA_MODE, 1U);	/* OltDbaSetMode(2) stored as 1 */
-	dba_field_set(e->w, F_GAP, FTTR_DBA_GAP);
-	dba_field_set(e->w, F_RATE_MODE, rate == FTTR_RATE_SYM ? 1U : 0U);
+	fttr_dba_field_set(e->w, F_DBA_MODE, 1U);	/* OltDbaSetMode(2) stored as 1 */
+	fttr_dba_field_set(e->w, F_GAP, FTTR_DBA_GAP);
+	fttr_dba_field_set(e->w, F_RATE_MODE, rate == FTTR_RATE_SYM ? 1U : 0U);
 }
 
 void fttr_dba_build(const struct fttr_dba_in *in, unsigned int n_in,
@@ -109,10 +120,10 @@ void fttr_dba_build(const struct fttr_dba_in *in, unsigned int n_in,
 
 		e->alloc = (uint16_t)(0x100U + in[i].onu_id);
 		e->slot = (uint8_t)(FTTR_MAX_ONUS + in[i].onu_id);
-		e->fix = dba_units(FTTR_DBA_FIX_BPS, rate);
-		e->ass = dba_units(guaranteed_mbps ? (uint64_t)guaranteed_mbps * 125000U :
+		e->fix = fttr_dba_units(FTTR_DBA_FIX_BPS, rate);
+		e->ass = fttr_dba_units(guaranteed_mbps ? (uint64_t)guaranteed_mbps * 125000U :
 					FTTR_DBA_ASS_BPS, rate);
-		e->bmax = dba_units((uint64_t)mbps * 125000U, rate);
+		e->bmax = fttr_dba_units((uint64_t)mbps * 125000U, rate);
 		fixed += e->fix;
 		assured += e->ass;
 	}
@@ -170,19 +181,19 @@ void fttr_dba_build(const struct fttr_dba_in *in, unsigned int n_in,
 				rate = in[k].rate;
 		}
 		memset(e->w, 0, sizeof(e->w));
-		dba_field_set(e->w, F_FIX, e->fix);
-		dba_field_set(e->w, F_ASS, e->ass);
-		dba_field_set(e->w, F_BMAX, e->bmax);
+		fttr_dba_field_set(e->w, F_FIX, e->fix);
+		fttr_dba_field_set(e->w, F_ASS, e->ass);
+		fttr_dba_field_set(e->w, F_BMAX, e->bmax);
 		/* TcontCfgUpdateDbaDbrMode: no DBRu when fix == bmax */
-		dba_field_set(e->w, F_DBRU, e->fix == e->bmax ? 0U : 1U);
+		fttr_dba_field_set(e->w, F_DBRU, e->fix == e->bmax ? 0U : 1U);
 		dba_common(e, rate);
-		dba_field_set(e->w, F_GAP_NEXT, i + 1U < n ? t->e[i + 1U].alloc : FTTR_DBA_NONE);
+		fttr_dba_field_set(e->w, F_GAP_NEXT, i + 1U < n ? t->e[i + 1U].alloc : FTTR_DBA_NONE);
 		if (!data) {
 			alone = i + 1U >= n || t->e[i + 1U].alloc != 0x100U + onu;
-			dba_field_set(e->w, F_PLOAM_EN, 1U);
-			dba_field_set(e->w, F_XAB, 2U);
-			dba_field_set(e->w, F_SOB, 1U);
-			dba_field_set(e->w, F_EOB, alone ? 1U : 0U);
+			fttr_dba_field_set(e->w, F_PLOAM_EN, 1U);
+			fttr_dba_field_set(e->w, F_XAB, 2U);
+			fttr_dba_field_set(e->w, F_SOB, 1U);
+			fttr_dba_field_set(e->w, F_EOB, alone ? 1U : 0U);
 			continue;
 		}
 		uint16_t next = FTTR_DBA_NONE;
@@ -198,11 +209,11 @@ void fttr_dba_build(const struct fttr_dba_in *in, unsigned int n_in,
 			e->weight = 1U;
 		if (e->weight > FTTR_DBA_WEIGHT_MAX)
 			e->weight = FTTR_DBA_WEIGHT_MAX;
-		dba_field_set(e->w, F_XAB, 1U);
-		dba_field_set(e->w, F_EOB, 1U);
-		dba_field_set(e->w, F_NEW_NEXT, next);
-		dba_field_set(e->w, F_NEW_WEIGHT, e->weight);
-		dba_field_set(e->w, F_NEW_CLASS, FTTR_DBA_CLASS);
+		fttr_dba_field_set(e->w, F_XAB, 1U);
+		fttr_dba_field_set(e->w, F_EOB, 1U);
+		fttr_dba_field_set(e->w, F_NEW_NEXT, next);
+		fttr_dba_field_set(e->w, F_NEW_WEIGHT, e->weight);
+		fttr_dba_field_set(e->w, F_NEW_CLASS, FTTR_DBA_CLASS);
 		if (t->new_head == FTTR_DBA_NONE)
 			t->new_head = e->alloc;
 	}

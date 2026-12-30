@@ -181,6 +181,20 @@ function valid_sn(sn) {
 	return match(sn || '', /^[A-Z]{4}[0-9A-Fa-f]{8}$|^[0-9A-Fa-f]{16}$/) != null;
 }
 
+/* Keep numeric replies from older daemons, including 0. Neither an
+ * absent key nor an empty string is a reading.
+ */
+function dbm_number(v) {
+	if (type(v) == 'string' && length(trim(v)))
+		v = +v;
+	return (type(v) in [ 'int', 'double' ] && v == v) ? v : null;
+}
+
+function valid_dbm(v) {
+	const n = dbm_number(v);
+	return (n != null && n > -39.5) ? n : null;
+}
+
 /* LOID / password: printable ASCII only, at most max_len bytes */
 function valid_loid_str(s, max_len) {
 	const v = '' + (s ?? '');
@@ -197,10 +211,27 @@ function valid_loid_str(s, max_len) {
 const LOID_AUTH_MODES = [ 'legacy', 'loid', 'loid_pw', 'accept_any' ];
 const LOID_MES = [ 'auto', 'ctc_65530', 'itu_256' ];
 const LOID_PROFILES = [ 'ct_fttr', 'custom' ];
+/* Empty (default), or 1..max type 3 preamble bytes. After ranging at most
+ * 133 (FTTR_T3_RANGED_MAX): the preamble has to fit between two ONUs; 117
+ * (FTTR_T3_RANGED_MAX_HW) with dba_mode 'hw', which leaves 128 bytes there.
+ */
+const T3_PRERANGED_MAX = 255;
+const T3_RANGED_MAX = 133;
+const T3_RANGED_MAX_HW = 117;
 
-/* zte_fttr.global.dba_mode: 'static' (default), 'hw' (stock hardware DBA), or 'auto' */
+/* zte_fttr.global.dba_mode: 'hw' (stock hardware DBA), 'static' or 'auto' (the
+ * default: hw, but static on a 1.244G native receiver)
+ */
 function dba_mode_of(v) {
 	return (v == 'hw' || v == 'auto') ? v : 'static';
+}
+
+/*
+ * zte_fttr.global.gpon_sym (slaves with 2.488G upstream), read as zte-fttrd
+ * does; null: not set, the board decides.
+ */
+function gpon_sym_of(v) {
+	return (v == null || v == '' || v == 'auto') ? null : v != '0';
 }
 
 /*
@@ -216,6 +247,15 @@ function dba_mbps(v) {
 		return null;
 	const n = +s;
 	return (n <= DBA_MBPS_MAX) ? n : null;
+}
+
+function valid_t3(v, max) {
+	if (v == '')
+		return true;
+	if (!match(v, /^[0-9]{1,3}$/))
+		return false;
+	const n = +v;
+	return n >= 1 && n <= max;
 }
 
 function valid_vlan(v) {
@@ -393,13 +433,17 @@ function parse_fttr_fdb(text) {
 		return null;
 	const out = [];
 	for (let line in split(text, '\n')) {
-		const m = match(trim(line), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})[ \t]+vid=([0-9]+)[ \t]+gem=0x([0-9a-fA-F]{1,4})[ \t]+onu=([0-9]+)([ \t]+age=([0-9]+))?([ \t]|$)/);
+		/* NNP prints a slot prefix and milliseconds. Older entries use
+		 * a bare MAC and age in seconds. Never treat a bad slot as new.
+		 */
+		const slot = match(trim(line), /^slot\[[ \t]*[0-9]+\][ \t]+mac=(.*)[ \t]+age_ms=([0-9]+)$/);
+		const m = match(slot ? slot[1] : trim(line), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})[ \t]+vid=([0-9]+)[ \t]+gem=0x([0-9a-fA-F]{1,4})[ \t]+onu=([0-9]+)([ \t]+age=([0-9]+))?([ \t]|$)/);
 		if (!m)
 			continue;
-		const age = (m[7] != null) ? +m[7] : 0;
+		const age = slot ? (+slot[2] / 1000.0) : ((m[7] != null) ? +m[7] : 0);
 		if (age > FDB_MAX_AGE)
 			continue;
-		push(out, { mac: lc(m[1]), vid: +m[3], gem: hex(m[4]), onu: +m[5], age: age });
+		push(out, { mac: lc(m[1]), vid: +m[3], gem: hex(m[4]), onu: +m[5], age: int(age) });
 	}
 	return out;
 }
@@ -619,6 +663,7 @@ function query_upstream_pon(uci) {
 		dual_bob: has_pon_dual_bob(),
 		rx_dbm: null,
 		tx_dbm: null,
+		olt_equipment_id: '',
 		wan_up: false,
 		wan_proto: '',
 		wan_ip: ''
@@ -646,19 +691,28 @@ function query_upstream_pon(uci) {
 		}
 		const opt = parsed?.optical || parsed?.ddm;
 		if (type(opt) == 'object') {
-			up.rx_dbm = opt.rx_power_dbm;
-			up.tx_dbm = opt.tx_power_dbm;
+			up.rx_dbm = valid_dbm(opt.rx_power_dbm);
+			up.tx_dbm = valid_dbm(opt.tx_power_dbm);
 			const raw_chip = (opt.chip && opt.chip != 'unknown') ? opt.chip :
 					 ((opt.calib_chip && opt.calib_chip != 'unknown') ? opt.calib_chip : '');
 			up.chip = clean_ascii(raw_chip, 24);
 		}
+		if (type(parsed?.omci) == 'object' && parsed.omci.olt_equipment_id)
+			up.olt_equipment_id = clean_ascii(parsed.omci.olt_equipment_id, 32);
 		if (type(parsed?.capabilities) == 'object' && parsed.capabilities.dual_bob != null)
 			up.dual_bob = !!parsed.capabilities.dual_bob;
 	} else if (up.present) {
 		const carrier = read_int('/sys/class/net/pon/carrier');
 		up.online = (carrier == 1);
-		up.state = up.online ? 'O5 (Operation)' : 'O1/LOS';
+		const is_epon = (index(up.mode, 'epon') >= 0);
+		up.state = is_epon ? (up.online ? 'ONLINE' : 'OFFLINE') : (up.online ? 'O5 (Operation)' : 'O1/LOS');
 	}
+
+	const pon_bridged = !!access('/sys/class/net/br-lan/brif/pon');
+	/* Joining a ZWRT master is automatic (zte-meshd bridges pon into br-lan) */
+	up.upstream_is_master = (match(up.olt_equipment_id || '', /FTTR|ZWRT|G7615|G100|ZX279/i) != null);
+	up.fttr_slave_enabled = up.upstream_is_master;
+	up.fttr_slave_joined = up.online && pon_bridged;
 
 	const wan_st = bus_call('network.interface.wan', 'status');
 	if (type(wan_st) == 'object') {
@@ -705,6 +759,7 @@ const methods = {
 				hairpin: g.hairpin != '0',
 				hw_upstream: g.hw_upstream != '0',
 				dba_mode: dba_mode_of(g.dba_mode),
+				gpon_sym: gpon_sym_of(g.gpon_sym),
 				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
 				max_mbps: dba_mbps(g.max_mbps) ?? 0,
 				iptv_vlan: +(g.iptv_vlan || 0),
@@ -712,10 +767,18 @@ const methods = {
 				loid_auth: (g.loid_auth in LOID_AUTH_MODES) ? g.loid_auth : (g.loid_auth ? 'invalid' : 'legacy'),
 				loid_me: g.loid_me || 'auto',
 				loid_profile: g.loid_profile || 'ct_fttr',
-				loid: valid_loid_str(g.loid, 24) ? (g.loid || '') : '',
+				loid: '' + (g.loid ?? ''),
+				loid_valid: valid_loid_str(g.loid, 24),
 				loid_password_set: !!(g.loid_password && length(g.loid_password)),
 				loid_dup_check: g.loid_dup_check == '1',
 				loid_retry_sec: +(g.loid_retry_sec || 30),
+				/* Plain GPON ONUs and receiver diagnostics */
+				debug: g.debug == '1',
+				t3_preranged: valid_t3(g.t3_preranged || '', T3_PRERANGED_MAX) ? (g.t3_preranged || '') : '',
+				t3_ranged: valid_t3(g.t3_ranged || '', T3_RANGED_MAX) ? (g.t3_ranged || '') : '',
+				keepalive_by_burst: g.keepalive_by_burst == '1',
+				request_password: g.request_password == '1',
+				o5_burst_watchdog: g.o5_burst_watchdog != '0',
 				/* dBuW optical levels from known third-party slaves */
 				onu_optical_fix: g.onu_optical_fix != '0'
 			};
@@ -743,6 +806,7 @@ const methods = {
 					const sn = uc(clean_ascii(o.sn || '', 24));
 					seen[sn] = true;
 					const sv = saved_onus[sn];
+					const rx = dbm_number(o.onu_rx_dbm);
 					push(onus, {
 						onu_id: o.onu_id,
 						sn: sn,
@@ -752,14 +816,16 @@ const methods = {
 						blocked: !!o.blocked,
 						whitelisted: sv ? sv.whitelisted : !!o.whitelisted,
 						state: clean_ascii(o.state || 'OFFLINE', 24),
-						offline_reason: (o.offline_reason in [ 'no_signal', 'power_off' ]) ? o.offline_reason : '',
 						distance_m: o.distance_m ?? 0,
-						olt_rx_dbm: o.olt_rx_dbm,
-						onu_rx_dbm: o.onu_rx_dbm,
-						onu_tx_dbm: o.onu_tx_dbm,
+						us_rate: (o.us_rate == '2.488G') ? '2.488G' : '1.244G',
+						offline_reason: (o.offline_reason in [ 'no_signal', 'power_off' ]) ? o.offline_reason : '',
+						olt_rx_dbm: valid_dbm(o.olt_rx_dbm),
+						onu_rx_dbm: valid_dbm(rx),
+						onu_rx_no_light: rx != null && rx <= -39.5,
+						onu_tx_dbm: valid_dbm(o.onu_tx_dbm),
 						onu_optical_fixed: !!o.onu_optical_fixed,
-						onu_rx_raw_dbm: o.onu_optical_fixed ? o.onu_rx_raw_dbm : null,
-						onu_tx_raw_dbm: o.onu_optical_fixed ? o.onu_tx_raw_dbm : null,
+						onu_rx_raw_dbm: o.onu_optical_fixed ? valid_dbm(o.onu_rx_raw_dbm) : null,
+						onu_tx_raw_dbm: o.onu_optical_fixed ? valid_dbm(o.onu_tx_raw_dbm) : null,
 						data_gem: o.data_gem,
 						uptime_s: o.uptime_s || 0,
 						unis: o.unis || [],
@@ -767,6 +833,10 @@ const methods = {
 						auth_status: +(o.auth_status || 0),
 						auth_me: clean_ascii(o.auth_me || 'none', 16),
 						loid: clean_ascii(o.loid || '', 24),
+						/* As the slave reported them (Request_Password reply) */
+						password: (o.password != null) ? '' + o.password : null,
+						password_hex: (o.password_hex != null) ? '' + o.password_hex : null,
+						password_replies: (o.password_replies != null) ? +o.password_replies : null,
 						auth_attempts: +(o.auth_attempts || 0),
 						auth_rejects: +(o.auth_rejects || 0),
 						auth_retry_s: +(o.auth_retry_s || 0),
@@ -817,13 +887,20 @@ const methods = {
 			for (let o in onus)
 				o.web = web_by_sn[o.sn] ?? { ip: '', path: '/', source: '' };
 
+			const up_pon = query_upstream_pon(uci);
+			const olt_tx = daemon?.laser_on ? valid_dbm(daemon?.olt_tx_dbm) : null;
 			return {
 				supported: hw_supported,
 				service_running: type(daemon) == 'object',
-				board_model: trim(readfile('/tmp/sysinfo/model') || (fpga.is_fpga132 ? 'ZTE ZXHN G7615' : 'ZTE ZXHN G7615AV5')),
+				board_model: trim(readfile('/tmp/sysinfo/model') || 'ZTE FTTR Gateway'),
 				config: cfg,
-				upstream_pon: query_upstream_pon(uci),
 				mgmt: mgmt,
+				upstream_pon: up_pon,
+				fttr_slave: {
+					enabled: !!up_pon.fttr_slave_enabled,
+					joined: !!up_pon.fttr_slave_joined,
+					upstream_is_master: !!up_pon.upstream_is_master
+				},
 				datapath: query_fttr_bridge(uci),
 				olt: {
 					is_fpga132: fpga.is_fpga132,
@@ -842,18 +919,32 @@ const methods = {
 					cal_file: daemon?.cal_file || null,
 					bob_chip: daemon?.bob_chip || null,
 					bob_id_ok: (daemon?.bob_id_ok != null) ? !!daemon.bob_id_ok : null,
-					tx_dbm: daemon?.olt_tx_dbm,
-					bias_ma: daemon?.olt_bias_ma,
-					temp_c: daemon?.olt_temp_c,
-					vcc_v: daemon?.olt_vcc_v,
-					/* zte-fttrd cannot use the LOID settings: no new slave gets service */
-					loid_invalid: !!daemon?.loid_invalid,
-					onu_optical_fix: (daemon?.onu_optical_fix != null) ? !!daemon.onu_optical_fix : null,
+					tx_dbm: olt_tx,
+					bias_ma: (daemon?.hw_ready && daemon?.olt_bias_ma != null) ? daemon.olt_bias_ma : null,
+					temp_c: (daemon?.hw_ready && daemon?.olt_temp_c != null) ? daemon.olt_temp_c : null,
+					vcc_v: (daemon?.hw_ready && daemon?.olt_vcc_v != null) ? daemon.olt_vcc_v : null,
 					/* null: zte-fttrd is not running, nothing is known */
 					hw_upstream_active: (daemon?.hw_upstream_active != null) ? !!daemon.hw_upstream_active : null,
 					hw_upstream_error: daemon?.hw_upstream_error ? clean_ascii(daemon.hw_upstream_error, 48) : null,
+					hw_upstream_held: !!daemon?.hw_upstream_held,
+					hw_upstream_trips: +(daemon?.hw_upstream_trips || 0),
+					hw_upstream_trips_total: +(daemon?.hw_upstream_trips_total || 0),
+					hw_upstream_last_trip: +(daemon?.hw_upstream_last_trip || 0),
+					hw_upstream_retry_in: (daemon?.hw_upstream_retry_in != null) ? +daemon.hw_upstream_retry_in : null,
+					bip_errors: +(daemon?.bip_errors || 0),
+					bip_last_delta: +(daemon?.bip_last_delta || 0),
+					relocks: +(daemon?.relocks || 0),
+					onu_optical_fix: (daemon?.onu_optical_fix != null) ? !!daemon.onu_optical_fix : null,
 					online_count: daemon?.online_count || 0,
+					loid_auth: daemon?.loid_auth || null,
+					loid_invalid: !!daemon?.loid_invalid,
+					/* LOID in effect on the master */
+					loid: (daemon?.loid != null) ? '' + daemon.loid : null,
+					urx_rx_mode: (daemon?.urx_rx_mode == 'native' || daemon?.urx_rx_mode == '2x') ? daemon.urx_rx_mode : null,
+					/* What runs; null: zte-fttrd is not running or its receiver not set up */
+					gpon_sym: (daemon?.hw_ready && daemon?.gpon_sym in [ 'on', 'off', 'unsupported' ]) ? daemon.gpon_sym : null,
 					/* Upstream bandwidth allocation in effect */
+					dba_mode: (daemon?.dba_mode in [ 'auto', 'hw', 'static' ]) ? daemon.dba_mode : null,
 					dba_mode_active: (daemon?.dba_mode_active in [ 'hw', 'static', 'none' ]) ? daemon.dba_mode_active : null,
 					dba_fallback_reason: clean_ascii(daemon?.dba_fallback_reason || '', 32),
 					dba_fallbacks: +(daemon?.dba?.fallbacks || 0)
@@ -876,6 +967,10 @@ const methods = {
 			if (g_mbps == null || m_mbps == null ||
 			    (g_mbps > 0 && m_mbps > 0 && g_mbps > m_mbps))
 				return { ok: false, error: 'DBA 带宽无效（0..2488 Mbps 的整数，0 为原厂默认；两者都不为 0 时保证带宽不得大于最大带宽）' };
+			if (p.gpon_sym != null && type(p.gpon_sym) != 'bool')
+				return { ok: false, error: '对称 GPON 开关必须为布尔值' };
+			if (p.gpon_sym != null && query_fpga_sysfs(null).is_fpga132)
+				return { ok: false, error: 'ZX279132 FPGA 不支持对称 GPON 设置' };
 			if (p.dba_mode != null && p.dba_mode != dba_mode_of(p.dba_mode))
 				return { ok: false, error: 'DBA 模式无效' };
 
@@ -883,11 +978,13 @@ const methods = {
 			uci.load('zte_fttr');
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
-			/* dba_mode is read at start: zte-fttrd refuses to reload a
-			 * change, and its init script then restarts it
+			/* dba_mode and gpon_sym are read at start: zte-fttrd refuses to
+			 * reload a change, and its init script then restarts it
 			 */
 			const old_dba = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode'));
 			const new_dba = (p.dba_mode != null) ? p.dba_mode : old_dba;
+			const old_sym = gpon_sym_of(uci.get('zte_fttr', 'global', 'gpon_sym'));
+			const new_sym = p.gpon_sym ?? old_sym;
 
 			const switched = (uci.get('zte_fttr', 'global', 'enabled') == '1') != !!p.enabled;
 
@@ -900,6 +997,8 @@ const methods = {
 			if (p.onu_optical_fix != null)
 				uci.set('zte_fttr', 'global', 'onu_optical_fix', p.onu_optical_fix ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'dba_mode', new_dba);
+			if (new_sym != old_sym)
+				uci.set('zte_fttr', 'global', 'gpon_sym', new_sym ? '1' : '0');
 			if (g_mbps >= 0)
 				uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
 			if (m_mbps >= 0)
@@ -957,7 +1056,7 @@ const methods = {
 			} else {
 				system(['/bin/sh', '-c', `(${init_cmd}) >/dev/null 2>&1 &`]);
 			}
-			return { ok: true, restarted: !!p.enabled && new_dba != old_dba };
+			return { ok: true, restarted: !!p.enabled && (new_dba != old_dba || new_sym != old_sym) };
 		}
 	},
 
@@ -1053,6 +1152,48 @@ const methods = {
 
 			/* Slaves admitted under other rules register again */
 			bus_call('zte.fttr', 'reload');
+			return { ok: true };
+		}
+	},
+
+	/* Plain GPON ONUs and receiver diagnostics: a reload is enough */
+	set_receiver: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			if (query_fpga_sysfs(null).is_fpga132)
+				return { ok: false, error: 'ZX279132 FPGA 不支持 ZX279201 接收诊断设置' };
+			const t3p = trim('' + (p.t3_preranged ?? ''));
+			const t3r = trim('' + (p.t3_ranged ?? ''));
+
+			if (!valid_t3(t3p, T3_PRERANGED_MAX))
+				return { ok: false, error: '测距前 T3 前导长度需留空或为 1..255 的整数' };
+			const uci = cursor();
+			uci.load('zte_fttr');
+			const t3r_max = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode')) == 'hw' ?
+				T3_RANGED_MAX_HW : T3_RANGED_MAX;
+			if (!valid_t3(t3r, t3r_max))
+				return { ok: false, error: sprintf('测距后 T3 前导长度需留空或为 1..%d 的整数（要放进两个从猫之间的间隔%s）',
+					t3r_max, t3r_max == T3_RANGED_MAX_HW ? '，硬件 DBA 下为 128 字节' : '') };
+
+			if (!uci.get('zte_fttr', 'global'))
+				uci.set('zte_fttr', 'global', 'fttr');
+			const setopt = (k, v) => {
+				if (length(v))
+					uci.set('zte_fttr', 'global', k, v);
+				else
+					uci.delete('zte_fttr', 'global', k);
+			};
+			uci.set('zte_fttr', 'global', 'debug', p.debug ? '1' : '0');
+			setopt('t3_preranged', t3p);
+			setopt('t3_ranged', t3r);
+			uci.set('zte_fttr', 'global', 'keepalive_by_burst', p.keepalive_by_burst ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'request_password', p.request_password ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'o5_burst_watchdog', (p.o5_burst_watchdog === false) ? '0' : '1');
+			uci.commit('zte_fttr');
+
+			if (uci.get('zte_fttr', 'global', 'enabled') == '1')
+				bus_call('zte.fttr', 'reload');
 			return { ok: true };
 		}
 	},

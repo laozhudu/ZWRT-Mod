@@ -37,6 +37,19 @@ function check(name, got, want) {
 check('la_add', t.mac_la_add('00:00:5e:00:53:10', 8), '02:00:5e:00:53:18');
 check('la_add carry', t.mac_la_add('00:00:5e:ff:ff:fc', 8), '02:00:5e:00:00:04');
 
+const slot = 'slot[ 20] mac=02:00:5E:00:53:18 vid=4000 gem=0x0101 onu=1 hw=1 dirty=0 age_ms=';
+const fdb = t.parse_fttr_fdb(join('\n', [
+	'comp_port=1 up_hw_req=1 up_hw_active=1 active=3 hw_installed=3',
+	slot + '12999', slot + '43200000', slot + '43200001', slot + 'invalid'
+]));
+check('NNP slot age cutoff', length(fdb), 2);
+check('NNP slot MAC', fdb[0]?.mac, '02:00:5e:00:53:18');
+check('NNP slot VLAN', fdb[0]?.vid, 4000);
+check('NNP slot GEM', fdb[0]?.gem, 257);
+check('NNP slot ONU', fdb[0]?.onu, 1);
+check('NNP slot age in seconds', fdb[0]?.age, 12);
+check('NNP slot age at limit', fdb[1]?.age, 43200);
+
 const uci = cursor(global.__confdir);
 uci.load('zte_fttr');
 let mgmt = t.mgmt_config(uci);
@@ -66,13 +79,29 @@ for (let x in so.slaves)
 	if (x.sn == 'TSTA00000003')
 		check('mgmt unreachable', x.web.ip, '');
 
-/* get_dashboard on 133 baseline: olt_chip == ZX279201, every live ONU row carries web */
+/* get_dashboard: every live ONU row carries web */
+fttr.onus[0].onu_tx_dbm = 2;
+fttr.onus[1].onu_rx_dbm = 0;
+fttr.onus[2].onu_rx_dbm = -40;
+fttr.onus[3].onu_rx_dbm = ' ';
+fttr.onus[4].onu_rx_dbm = false;
+fttr.onus[5].onu_rx_dbm = '-19.5';
 const d = t.methods.get_dashboard.call({ args: {} });
 check('133 default olt_chip', d.olt.olt_chip, 'ZX279201');
 check('133 default is_fpga132', d.olt.is_fpga132, false);
 const o = {};
 for (let x in d.onus)
 	o[x.sn] = x;
+check('unsampled RX', o.TSTA00000001.onu_rx_dbm === null, true);
+check('independent TX', o.TSTA00000001.onu_tx_dbm, 2);
+check('unsampled OLT', o.TSTA00000001.olt_rx_dbm === null, true);
+check('measured zero RX', o.TSTA00000002.onu_rx_dbm === 0, true);
+check('unsampled TX', o.TSTA00000002.onu_tx_dbm === null, true);
+check('empty RX', o.TSTB00000004.onu_rx_dbm === null, true);
+check('boolean RX', o.TSTA00000005.onu_rx_dbm === null, true);
+check('legacy numeric RX', o.TSTA00000006.onu_rx_dbm, -19.5);
+check('no sample is not no light', o.TSTA00000001.onu_rx_no_light, false);
+check('no light', o.TSTA00000003.onu_rx_no_light, true);
 check('dash arp-only', o.TSTA00000001?.web?.ip, '192.0.2.47');
 check('dash stock', o.TSTB00000004?.web?.ip, '192.0.2.34');
 check('dash stock path', o.TSTB00000004?.web?.path, '/');
@@ -87,6 +116,16 @@ check('dash online reason', o.TSTA00000001?.offline_reason, '');
 check('up config default', d.config.hw_upstream, true);
 check('up active', d.olt.hw_upstream_active, false);
 check('up error', d.olt.hw_upstream_error, 'held');
+check('up held', d.olt.hw_upstream_held, true);
+fttr.hw_upstream_active = null;
+fttr.hw_upstream_error = 'no_driver';
+fttr.hw_upstream_held = false;
+const unknown = t.methods.get_dashboard.call({ args: {} });
+check('up path not reported', unknown.olt.hw_upstream_active === null, true);
+check('up driver absent', unknown.olt.hw_upstream_error, 'no_driver');
+fttr.hw_upstream_active = true;
+const reported = t.methods.get_dashboard.call({ args: {} });
+check('up path reported', reported.olt.hw_upstream_active === true, true);
 
 /* Non-132 platform must reject activate_fpga_firmware and clean stage file */
 writefile(stage_path, 'dummy');
@@ -142,11 +181,115 @@ check('132 valid activate temp_valid', ok_res.fpga_temp_valid, true);
 check('132 valid activate temp_c', ok_res.fpga_temp_c, 48.5);
 check('132 valid stage unlinked', lstat(stage_path), null);
 
+check('132 reject symmetric GPON setting',
+	t.methods.set_global.call({ args: { payload: { gpon_sym: true } } }).ok, false);
+check('132 reject ZX201 receiver setting',
+	t.methods.set_receiver.call({ args: { payload: { t3_ranged: '17' } } }).ok, false);
+unlink(sysdir + '/olt_type');
+
 /* get_mgmt_leases still lists the management leases */
 daemon_active = true;
 const ml = t.methods.get_mgmt_leases.call({ args: {} });
 check('mgmt leases', join(',', map(ml.leases, (l) => l.ip)), '198.51.100.20,198.51.100.30');
 check('mgmt slaves', length(ml.slaves), 8);
+
+/* set_global: reload_config runs only when FTTR is switched on or off */
+let cmds = [];
+global.system = function(c) { push(cmds, (type(c) == 'array') ? c[2] : c); return 0; };
+global.__confdir = ARGV[2];
+function set_global(enabled, hairpin, more) {
+	cmds = [];
+	const r = t.methods.set_global.call({ args: { payload: { enabled, hairpin, auto_bridge: true, ...(more || {}) } } });
+	return r?.ok ? join('|', cmds) : r?.error;
+}
+const Q = ' >/dev/null 2>&1';
+const EVENT = `ubus call service event '{"type":"config.change","data":{"package":"zte_fttr"}}'`;
+const bus0 = global.__fake_bus;
+let registered = true;
+global.__fake_bus = (obj, method, args) => (obj == 'service' && method == 'list') ?
+	(registered ? { 'zte-fttrd': {} } : {}) : bus0(obj, method, args);
+check('save, still on', set_global(true, true), `(/etc/init.d/zte-fttrd reload)${Q} &`);
+check('switch off', set_global(false, true), `(/sbin/reload_config; ${EVENT})${Q} &`);
+check('save, still off', set_global(false, false), `(/etc/init.d/zte-fttrd stop)${Q} &`);
+check('switch on', set_global(true, false), `(/sbin/reload_config; ${EVENT})${Q} &`);
+/* not registered in procd: no trigger, so the init script is called too */
+registered = false;
+check('switch off, not registered', set_global(false, false), `(/sbin/reload_config; ${EVENT}; /etc/init.d/zte-fttrd stop)${Q} &`);
+check('switch on, not registered', set_global(true, false), `(/sbin/reload_config; ${EVENT}; /etc/init.d/zte-fttrd reload)${Q} &`);
+registered = true;
+
+/* gpon_sym: kept unless sent. zte-fttrd refuses to reload a change of it or of
+ * dba_mode, its init script then restarts it
+ */
+function sym_uci(v) {
+	const c = cursor(global.__confdir);
+	c.load('zte_fttr');
+	if (v != null) {
+		c.set('zte_fttr', 'global', 'gpon_sym', v);
+		c.commit('zte_fttr');
+	}
+	return c.get('zte_fttr', 'global', 'gpon_sym');
+}
+function dash() { return t.methods.get_dashboard.call({ args: {} }); }
+const RELOAD = `(/etc/init.d/zte-fttrd reload)${Q} &`;
+check('sym unset', dash().config.gpon_sym, null);
+check('sym not sent: reload', set_global(true, true), RELOAD);
+check('sym not sent: still unset', sym_uci(), null);
+check('sym on: reload', set_global(true, true, { gpon_sym: true }), RELOAD);
+check('sym on: stored', sym_uci(), '1');
+check('sym on: config', dash().config.gpon_sym, true);
+check('sym on again: reload', set_global(true, true, { gpon_sym: true }), RELOAD);
+check('sym off: reload', set_global(true, true, { gpon_sym: false }), RELOAD);
+check('sym off: stored', sym_uci(), '0');
+check('sym off: config', dash().config.gpon_sym, false);
+check('sym auto kept', sym_uci('auto') && set_global(true, true) && sym_uci(), 'auto');
+for (let invalid in [ '0', 'false', 0, 1, [] ]) {
+	check('sym needs a boolean', set_global(true, true, { gpon_sym: invalid }), '对称 GPON 开关必须为布尔值');
+	check('invalid sym: no reload', length(cmds), 0);
+	check('invalid sym: board default kept', sym_uci(), 'auto');
+}
+check('sym changed while off: stop', set_global(false, true, { gpon_sym: true }), `(/sbin/reload_config; ${EVENT})${Q} &`);
+check('sym state unknown', dash().olt.gpon_sym, null);
+set_global(true, true);
+fttr.hw_ready = true; fttr.gpon_sym = 'on';
+check('sym state on', dash().olt.gpon_sym, 'on');
+
+/* dba_mode: 'static' unless hw or auto is set; set_receiver reloads only and
+ * leaves options of older releases alone
+ */
+function opt(k, v) {
+	const c = cursor(global.__confdir);
+	c.load('zte_fttr');
+	if (v != null) {
+		c.set('zte_fttr', 'global', k, v);
+		c.commit('zte_fttr');
+	}
+	return c.get('zte_fttr', 'global', k);
+}
+function restarted(enabled, extra) {
+	const r = t.methods.set_global.call({ args: { payload: { enabled, auto_bridge: true, ...extra } } });
+	return r?.ok ? r.restarted : 'refused';
+}
+function set_receiver(t3_ranged) {
+	cmds = [];
+	const r = t.methods.set_receiver.call({ args: { payload: { t3_ranged } } });
+	return r?.ok ? join('|', cmds) : 'refused';
+}
+opt('dba_mode', '');
+check('dba unset is static', dash().config.dba_mode, 'static');
+check('dba static to hw: restarted', restarted(true, { dba_mode: 'hw' }), true);
+check('dba hw again: not restarted', restarted(true, { dba_mode: 'hw' }), false);
+check('sym change: restarted', restarted(true, { gpon_sym: false }), true);
+check('dba hw: config', dash().config.dba_mode, 'hw');
+check('t3 over the hw gap', set_receiver('119'), 'refused');
+check('dba to auto: reload', set_global(true, true, { dba_mode: 'auto' }), RELOAD);
+check('dba auto: stored', opt('dba_mode'), 'auto');
+check('dba bad value', set_global(true, true, { dba_mode: 'x' }), 'DBA 模式无效');
+opt('urx_native_profile', 'stock_full');
+check('t3 in the static gap: no restart', set_receiver('119'), '');
+check('t3 stored', opt('t3_ranged'), '119');
+check('old option left alone', opt('urx_native_profile'), 'stock_full');
+check('old option not shown', dash().config.urx_native_profile, null);
 
 print(fails ? `FAILED ${fails}\n` : 'ALL OK\n');
 exit(fails ? 1 : 0);

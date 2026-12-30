@@ -141,6 +141,13 @@ var callSetLoid = rpc.declare({
 	expect: { '': {} }
 });
 
+var callSetReceiver = rpc.declare({
+	object: 'luci.zte_fttr',
+	method: 'set_receiver',
+	params: ['payload'],
+	expect: { '': {} }
+});
+
 var callGetMgmtLeases = rpc.declare({
 	object: 'luci.zte_fttr',
 	method: 'get_mgmt_leases',
@@ -258,9 +265,82 @@ function svgEl(tag, attrs, children) {
 	return el;
 }
 
-function fmtDbm(v) {
-	var n = (v === null || v === undefined || v === '') ? NaN : Number(v);
-	return (isFinite(n) && n > -39.5) ? (n.toFixed(2) + ' dBm') : '--';
+function dbmNumber(v) {
+	if (typeof v !== 'number' && !(typeof v === 'string' && v.trim()))
+		return null;
+	var n = Number(v);
+	return isFinite(n) ? n : null;
+}
+
+function validDbm(v) {
+	var n = dbmNumber(v);
+	return n !== null && n > -39.5;
+}
+
+function fmtDbm(v, online, noLight) {
+	var n = dbmNumber(v);
+	if (n !== null && n > -39.5)
+		return n.toFixed(2) + ' dBm';
+	if (!online)
+		return '--';
+	return (noLight || n !== null) ? '无光' : '暂无读数';
+}
+
+function rxPowerStatus(v, noLight) {
+	if (!validDbm(v))
+		return { tone: 'muted', text: fmtDbm(v, true, noLight) };
+	var n = Number(v);
+	if (n > -6.0)
+		return { tone: 'err', text: '过载' };
+	if (n > -8.0)
+		return { tone: 'warn', text: '偏强' };
+	if (n >= -25.0)
+		return { tone: 'ok', text: '健康' };
+	if (n >= -28.0)
+		return { tone: 'warn', text: '弱光' };
+	return { tone: 'err', text: '严重弱光' };
+}
+
+function fmtPonMode(mode) {
+	var m = String(mode || 'gpon').toLowerCase();
+	if (m === 'xgpon') return 'XG-PON';
+	if (m === 'xgspon') return 'XGS-PON';
+	if (m === '10gepon_sym') return '10G-EPON 对称';
+	if (m === '10gepon_asym') return '10G-EPON 非对称';
+	if (m === 'epon') return 'EPON';
+	return 'GPON';
+}
+
+function fmtUptime(sec) {
+	var s = Math.floor(Number(sec) || 0);
+	if (s <= 0) return '--';
+	var d = Math.floor(s / 86400);
+	var h = Math.floor((s % 86400) / 3600);
+	var m = Math.floor((s % 3600) / 60);
+	var r = s % 60;
+	if (d > 0) return d + '天 ' + h + '时 ' + m + '分';
+	if (h > 0) return h + '时 ' + m + '分';
+	if (m > 0) return m + '分 ' + r + '秒';
+	return r + '秒';
+}
+
+/* Why the master took it offline, as far as it knows */
+function offlineText(reason) {
+	return reason === 'power_off' ? '离线（断电）' :
+		reason === 'no_signal' ? '离线（收不到光信号）' : '离线';
+}
+
+function fmtOnuState(st, blocked, reason) {
+	if (blocked || st === 'ROGUE_ISOLATED')
+		return { tone: 'err', text: '已隔离' };
+	var s = String(st || 'OFFLINE').toUpperCase();
+	if (s === 'OMCI_SYNCED' || s === 'ONLINE' || s === 'O5')
+		return { tone: 'ok', text: '在线就绪' };
+	if (s === 'RANGED' || s === 'OMCI_INIT' || s === 'SYNCING')
+		return { tone: 'warn', text: '配置同步中' };
+	if (s === 'DISCOVERED' || s === 'RANGING')
+		return { tone: 'warn', text: '测距注册中' };
+	return { tone: 'muted', text: offlineText(reason) };
 }
 
 function fmtBytes(n) {
@@ -271,27 +351,61 @@ function fmtBytes(n) {
 	return (i === 0 ? v.toFixed(0) : v.toFixed(2)) + ' ' + u[i];
 }
 
-/* Why the master took a slave offline, as far as it knows */
-function offlineText(reason) {
-	return reason === 'power_off' ? '离线（断电）' :
-		reason === 'no_signal' ? '离线（收不到光信号）' : '离线';
-}
-
 function opticalStroke(dbm, online, blocked) {
 	if (!online || blocked) return 'var(--zfttr-err)';
+	if (!validDbm(dbm)) return 'var(--zfttr-accent)';
 	var n = Number(dbm);
-	if (!isFinite(n)) return 'var(--zfttr-accent)';
+	if (n > -6.0) return 'var(--zfttr-err)';
+	if (n > -8.0) return 'var(--zfttr-warn)';
 	if (n >= -25.0) return 'var(--zfttr-ok)';
 	if (n >= -28.0) return 'var(--zfttr-warn)';
 	return 'var(--zfttr-err)';
 }
 
+function pad2(n) {
+	return (n < 10 ? '0' : '') + n;
+}
+
+/* Wall clock of a reboot-guard trip (seconds since the epoch), or '--' */
+function fmtTripTime(sec) {
+	if (!sec || sec <= 0)
+		return '--';
+	var d = new Date(sec * 1000);
+	return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+		' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+/* "in a row / all · last" text of the hardware upstream reboot guard */
+function hwGuardTrips(olt) {
+	var total = olt.hw_upstream_trips_total || 0;
+	if (!total)
+		return '无';
+	return '连续 ' + (olt.hw_upstream_trips || 0) + ' 次 / 累计 ' + total + ' 次 · 最近 ' +
+		fmtTripTime(olt.hw_upstream_last_trip);
+}
+
+/* What the held banner says about the next automatic try */
+function hwGuardHeldText(olt) {
+	var head = '连续 ' + (olt.hw_upstream_trips || 0) + ' 次在开启后 3 分钟内异常重启（累计 ' +
+		(olt.hw_upstream_trips_total || 0) + ' 次，最近一次 ' + fmtTripTime(olt.hw_upstream_last_trip) +
+		'），已自动暂停以防循环重启。';
+	var left = olt.hw_upstream_retry_in;
+	if (left == null || left < 0)
+		return head + '自动重试次数已用完，确认链路稳定后请在「从光猫准入与业务」点击“保存并应用”重新启用。';
+	if (left === 0)
+		return head + '本次开机已稳定运行满 10 分钟，正在自动重试。';
+	return head + '本次开机稳定运行满 10 分钟后会自动重试一次（约 ' + Math.ceil(left / 60) +
+		' 分钟后）；也可在「从光猫准入与业务」点击“保存并应用”立即重新启用。';
+}
+
 /* Which path upstream from the slaves takes now, not which one was asked for */
 var upstreamErrors = {
-	'unsupported': '当前 RX hash 布局不支持',
+	'unsupported': '当前设备或固件不支持硬件上行',
 	'fttr0_down': 'fttr0 未启用或未 UP',
 	'client_isolate': '客户端隔离已开启',
-	'no_driver': '驱动不支持',
+	'held': '重启保护已暂停',
+	'no_driver': '驱动未提供状态',
+	'unreported': '驱动状态无效',
 	'inactive': '驱动已停用'
 };
 
@@ -299,9 +413,13 @@ function upstreamPath(data) {
 	var cfg = (data && data.config) || {};
 	var olt = (data && data.olt) || {};
 
-	if (olt.hw_upstream_active == null)
-		return { tone: 'muted', text: '未知（服务未运行）' };
-	if (olt.hw_upstream_active)
+	if (cfg.enabled === false)
+		return { tone: 'muted', text: '下行已关' };
+	if (olt.hw_upstream_active == null) {
+		var reason = upstreamErrors[olt.hw_upstream_error];
+		return { tone: 'muted', text: reason ? '状态未知（' + reason + '）' : '状态未知' };
+	}
+	if (olt.hw_upstream_active === true)
 		return { tone: 'ok', text: 'NPU 硬件转发' };
 	if (cfg.hw_upstream === true)
 		return {
@@ -337,9 +455,11 @@ function upstreamWavelength(mode) {
 	return '1310/1490nm';
 }
 
-/* End-to-End SVG Topology: [运营商 OLT] ==上行 PON==> [FTTR 主网关] ==下行 FTTR==> [分光器] ==> [从光猫 #0..#15] */
+/* End-to-End SVG Topology: [运营商/上级 FTTR OLT] ==上行 PON==> [本机网关] ==下行 FTTR==> [ODN 分光器] ==> [从光猫 #0..#15] */
 function renderTopologySvg(data, selectedSn, onSelectOnu) {
 	var up = data.upstream_pon || {};
+	var slave = data.fttr_slave || {};
+	var cfg = data.config || {};
 	var olt = data.olt || {};
 	var onus = Array.isArray(data.onus) ? data.onus : [];
 	var rows = Math.max(1, onus.length);
@@ -351,8 +471,11 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		'viewBox': '0 0 980 ' + height
 	});
 
-	/* 1. Upstream ISP OLT -> Master Gateway */
+	/* 1. Upstream OLT -> Local Gateway */
 	var upColor = up.online ? 'var(--zfttr-ok)' : 'var(--zfttr-warn)';
+	var isSlave = !!slave.enabled;
+	var isRelay = isSlave && cfg.enabled === true;
+	var upStateLabel = up.online ? (String(up.mode || '').toLowerCase().indexOf('epon') >= 0 ? '在线' : 'O5') : (up.state || '离线');
 	svg.appendChild(svgEl('line', {
 		x1: 165, y1: midY, x2: 270, y2: midY,
 		stroke: upColor, 'stroke-width': 3,
@@ -361,21 +484,23 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 	svg.appendChild(svgEl('text', {
 		x: 217, y: midY - 10, 'text-anchor': 'middle',
 		fill: 'var(--zfttr-muted)', 'font-size': 11
-	}, [ (up.mode || 'gpon').toUpperCase() + ' ' + (up.online ? 'O5' : up.state || '离线') ]));
+	}, [ fmtPonMode(up.mode) + ' ' + upStateLabel ]));
 	svg.appendChild(svgEl('text', {
 		x: 217, y: midY + 16, 'text-anchor': 'middle',
 		fill: 'var(--zfttr-text)', 'font-size': 10.5
 	}, [ 'RX ' + fmtDbm(up.rx_dbm) ]));
 
-	/* ISP OLT Box */
+	/* Upstream OLT Box */
+	var upTitle = isSlave ? '上级 FTTR 主光猫' : '运营商局端 OLT';
+	var upSub = isSlave ? (slave.joined ? '已桥接上级光网' : '等待光纤接入') : (up.wan_up ? ('WAN: ' + (up.wan_ip || '已拨通')) : '上联光纤接入');
 	var upWaveTxt = upstreamWavelength(up.mode) + (up.chip ? (' · ' + up.chip) : '');
 	svg.appendChild(svgEl('g', {}, [
 		svgEl('rect', {
 			x: 20, y: midY - 34, width: 145, height: 68, rx: 10,
 			fill: 'var(--zfttr-surface)', stroke: upColor, 'stroke-width': 1.8
 		}),
-		svgEl('text', { x: 92, y: midY - 10, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 12.5, 'font-weight': 700 }, [ '运营商局端 OLT' ]),
-		svgEl('text', { x: 92, y: midY + 8, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 11 }, [ up.wan_up ? ('WAN: ' + (up.wan_ip || '已拨通')) : '上联光纤接入' ]),
+		svgEl('text', { x: 92, y: midY - 10, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 12.5, 'font-weight': 700 }, [ upTitle ]),
+		svgEl('text', { x: 92, y: midY + 8, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 11 }, [ upSub ]),
 		svgEl('text', { x: 92, y: midY + 24, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 10.5 }, [ upWaveTxt ])
 	]));
 
@@ -385,18 +510,21 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 	var chipSub = olt.is_fpga132 ?
 		('ZX279132 FPGA OLT + ' + bobName + ' (fttr0)') :
 		('ZX279201 OLT + ' + bobName + ' (fttr0)');
+	var roleTag = isRelay ? '（级联中继）' : (isSlave ? '（从光猫）' : '');
+	var hwFwdTxt = !cfg.enabled ? '下行已关' : (olt.hw_upstream_held ? '重启保护暂停' :
+		(olt.hw_upstream_active == null ? '转发状态未知' : (olt.hw_upstream_active === true ? 'NPU 硬件转发' : 'CPU 转发')));
 	svg.appendChild(svgEl('g', {}, [
 		svgEl('rect', {
 			x: 270, y: midY - 44, width: 205, height: 88, rx: 12,
 			fill: 'var(--zfttr-surface)', stroke: oltColor, 'stroke-width': 2.2
 		}),
-		svgEl('text', { x: 372, y: midY - 20, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 13, 'font-weight': 700 }, [ data.board_model || (olt.is_fpga132 ? 'G7615 主网关' : 'G7615AV5 主网关') ]),
+		svgEl('text', { x: 372, y: midY - 20, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 12.5, 'font-weight': 700 }, [ (data.board_model || 'FTTR 网关') + roleTag ]),
 		svgEl('text', { x: 372, y: midY - 2, 'text-anchor': 'middle', fill: 'var(--zfttr-accent)', 'font-size': 11, 'font-weight': 600 }, [ chipSub ]),
 		svgEl('text', { x: 372, y: midY + 15, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 11 }, [ '1490nm TX: ' + fmtDbm(olt.tx_dbm) ]),
-		svgEl('text', { x: 372, y: midY + 31, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 10.5 }, [ 'SDT 13 (0x0d) | 在线 ' + (olt.online_count || 0) + ' 台' ])
+		svgEl('text', { x: 372, y: midY + 31, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 10.5 }, [ hwFwdTxt + ' | 在线 ' + (olt.online_count || 0) + ' 台' ])
 	]));
 
-	/* Trunk Fiber Master -> 1:N Optical Splitter */
+	/* Trunk Fiber Master -> Optical Splitter (ODN) */
 	svg.appendChild(svgEl('line', {
 		x1: 475, y1: midY, x2: 565, y2: midY,
 		stroke: oltColor, 'stroke-width': 3,
@@ -426,7 +554,7 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 	onus.forEach(function(o, idx) {
 		var cy = Math.round(46 + idx * ((height - 92) / Math.max(1, onus.length - 1)));
 		if (onus.length === 1) cy = midY;
-		var stroke = opticalStroke(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm, o.online, o.blocked);
+		var stroke = opticalStroke(o.onu_rx_dbm, o.online, o.blocked);
 		var isSel = selectedSn && selectedSn === o.sn;
 
 		var pathD = 'M 623 ' + midY + ' C 675 ' + midY + ', 675 ' + cy + ', 725 ' + cy;
@@ -436,7 +564,9 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		}));
 
 		var distTxt = (o.online && o.distance_m > 0) ? (o.distance_m.toFixed(1) + 'm | ') : '';
-		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm)) : (o.blocked ? '已隔离' : offlineText(o.offline_reason));
+		if (o.online && o.us_rate === '2.488G')
+			distTxt = '2.5G对称 | ' + distTxt;
+		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm, true, o.onu_rx_no_light)) : (o.blocked ? '已隔离' : '离线');
 		var titleName = o.display_name || o.alias || o.sn || 'ONU';
 		var subLabel = (o.model && o.model !== titleName) ? o.model : (o.sn || 'ONU');
 		var g = svgEl('g', { 'class': 'zfttr-node-box' }, [
@@ -525,6 +655,7 @@ return baseclass.extend({
 	onuWebUrl: onuWebUrl,
 	setGlobal: callSetGlobal,
 	setLoid: callSetLoid,
+	setReceiver: callSetReceiver,
 	getMgmtLeases: callGetMgmtLeases,
 	setMgmt: callSetMgmt,
 	saveOnu: callSaveOnu,
@@ -533,12 +664,20 @@ return baseclass.extend({
 	activateFpgaFirmware: callActivateFpgaFirmware,
 	uploadAndActivateFpga: uploadAndActivateFpga,
 	fpgaStateInfo: fpgaStateInfo,
+	validDbm: validDbm,
 	fmtDbm: fmtDbm,
-	fmtBytes: fmtBytes,
+	rxPowerStatus: rxPowerStatus,
+	fmtPonMode: fmtPonMode,
+	fmtUptime: fmtUptime,
+	fmtOnuState: fmtOnuState,
 	offlineText: offlineText,
+	fmtBytes: fmtBytes,
 	pill: pill,
 	upstreamPath: upstreamPath,
 	opticalFixMark: opticalFixMark,
+	fmtTripTime: fmtTripTime,
+	hwGuardTrips: hwGuardTrips,
+	hwGuardHeldText: hwGuardHeldText,
 	confirmModal: confirmModal,
 	renderTopologySvg: renderTopologySvg
 });
