@@ -108,7 +108,7 @@ struct zx279133_eth {
 	u8 primary_xmac_index, primary_hw_port, pon_mode;
 	bool has_pon_port, primary_link_up, hardware_prepared, multi_port_mode;
 	bool red_prepared, ppu_sqm_ext_active, zx201_tagging, ssch_prepared, usch_prepared;
-	struct { struct net_device *usb_ndev; bool smac0_active; u8 bind_seq; } usb;
+	struct { struct net_device *usb_ndev; bool smac0_active, direct_active; u8 bind_seq; } usb;
 	struct { struct net_device *ndev; u8 hw_port, mac_index; bool opened, link_up; } phys_ports[4];
 	struct {
 		struct { struct { bool applied, configured; } status; }
@@ -459,6 +459,29 @@ int main(void)
 	next_sample();
 	expect(22, 66, 136);
 	expect_sources(BIT(6), BIT(4) | BIT(2));
+
+	puts("-- direct USB counts only the bound device, without a SMAC0 queue");
+	reset();
+	e.multi_wan_ports = 0;
+	e.usb.usb_ndev = &usb;
+	e.usb.direct_active = true;
+	e.usb.bind_seq = 7;
+	expect(0, 0, 0);
+	CHECK(s.ul_tx_bytes == usb.tx_bytes && s.dl_tx_bytes == xmac.tx_bytes + ge.tx_bytes);
+	CHECK((s.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK) ==
+	      (sources(BIT(7), BIT(4) | BIT(2)) | (7U << ZTE_NPU_QOS_TELEM_USB_SEQ_SHIFT)));
+	e.usb.direct_active = false;
+	next_sample();
+	expect(0, 0, 0);
+	expect_sources(0, BIT(4) | BIT(2));
+	CHECK(!s.ul_tx_bytes);
+	e.usb.direct_active = true;
+	e.multi_wan_ports = BIT(6);
+	shape(ZX279133_QOS_PORT_PON, true);
+	next_sample();
+	expect(22, 66, 136);
+	expect_sources(BIT(6), BIT(4) | BIT(2));
+	CHECK(s.ul_tx_bytes == pon.tx_bytes);
 
 	puts("-- download-only USB WAN samples LAN queues without SMAC0 reads");
 	reset();
