@@ -3,7 +3,7 @@
 ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支的增强分支，重点在 **FTTR 主从组网**（ZWRT 自己做迷你 OLT 主光猫和从光猫）、**Mesh**、**NPU / Wi-Fi 硬件转发**和几台机型的移植。固件在本仓库 [Releases](https://github.com/vhu231/ZWRT-Mod/releases) 发布，再同步到各机型仓库。
 
 - **上游原说明**：[README.origin.md](README.origin.md)。编译方法、支持机型、通用功能、PPU 槽位和调试接口都看那里。该文件是上游 `7de14a2cae` 的 README 原文，最新版请看[上游仓库](https://github.com/fxfall/ZWRT#readme)。
-- **当前上游基线**：已合入上游 `next` 的 `0202a35d50`（内核 7.3.11）。各机型正式版对应的基线以各自更新日志为准。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
+- **当前上游基线**：已合入上游 `next` 的 `af142b2aeb`（内核 7.3.11）。各机型正式版对应的基线以各自更新日志为准。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
 - **哪些测过、哪些没有**：见[实测状态](#实测状态)和[已知风险](#已知风险)，每个版本的细节以[更新日志](changelog)里的验证表为准。
 - **更新日志**：每个版本一个文件，都在 [`changelog/`](changelog)；Release 页只放固件下载和必看的提醒。
 - 本页只写 ZWRT-Mod 在上游之上的改动。以前写在 README 里的细节（组播来源对照表、4-Bulk DDR 与 FAST_STAT、FTTR 伴随口 lan1 的队列、PPU 槽位分配等）见[旧版 README](https://github.com/vhu231/ZWRT-Mod/blob/86eb748cca/README.md) 和 [`docs/`](docs)。
@@ -133,7 +133,9 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
   - 自己改过 LAN 地址的，只关 DHCP 服务器，地址不动；本机有自己的上网线路时不切换。
   - 切换后要到主路由的 DHCP 租约里查从机的新地址。从机如果没有地址、又连续几分钟找不到主光猫（例如拔掉网线后重启），会临时恢复 192.168.1.1（不开 DHCP，电脑要手动设地址），接回后自动取消。
   - 在从机 LuCI 的 Mesh 总览页点“解绑恢复独立路由”会恢复原来的 LAN 和 DHCP 服务器。不想自动切换就设 `zmesh.global.wired_lan_auto=0`。
-- **无线回程**（`zmesh.global.backhaul_policy`，默认 `wired` 不启用；可选 `auto` 有线优先、`wireless`）：从机的光纤或网线断开后改用 5G 无线（802.11s，SAE 加密）连主机，线路恢复后切回。从机要先用有线入过网。打开后主机 5G 固定在回程信道，回程流量由 CPU 转发；已在该信道上的 5G 保持原频宽（含 160 MHz），需要换信道时不做新的雷达检测，可能降到 80 MHz。功能在软件包 `zmesh-backhaul` 中，带 Wi-Fi 的固件都已包含。
+- **无线回程**　`zmesh.global.backhaul_policy` 默认是 `wired`，只走光纤或网线。启用 `auto` 或 `wireless` 之前，建议保留有线管理通道。
+  - **EasyMesh WDS**　兼容四地址模式的节点可以使用主网回程。主机分别向双频主网下发回程角色，访客和 IoT 网络只服务终端。切回仅有线后，主机撤销自己设置的 WDS、Multi-AP 和 WPS 选项，保留用户后来改过的值。无线配对和实际吞吐需要在对应机型上验证。
+  - **802.11s**　安装 `zmesh-backhaul` 后，先让从机有线入网。`auto` 优先使用有线，断开后可改用 5 GHz 无线回程，线路恢复后切回。`wireless` 只用无线回程。开启后主机 5 GHz 固定在回程信道，流量由 CPU 转发。已在该信道上的 5 GHz 保持原频宽（含 160 MHz），换信道时可能降至 80 MHz。手工配置的 802.11s 接口沿用原信道，不提供自动切换。
 - **默认角色（Full / Lite）**：Full 默认 Mesh 控制器，Lite 默认零接触 agent；默认只用有线回程（光纤或网线），默认不开双频合一和级联。由 `CONFIG_ZMESH_EDITION` 或机型叠加层设置，每个版型只执行一次，尊重 `user_disabled`。
 - **原厂式 Wi-Fi 接管**：保留用户自己的 AP，只追加 Mesh 选项并记录原值，关闭 Mesh 时还原；只用 uci 打开 Mesh 时也会接管。用户原来的 Wi-Fi 名称和密码只在两种情况下自动导入 Mesh 配置，且只导入一次：Full 首次设置，或从 zte-meshd 迁移时旧配置里没有 Wi-Fi 的已启用控制器。Lite 和 LuCI 快速设置都不导入，LuCI 用表单里填的 Wi-Fi。
 - **补发 Wi-Fi 设置**：主光猫改 Wi-Fi 名称、密钥或加密方式时，从光猫如果正好断线或没收到通知，主光猫会重发通知，直到它取到新设置；每次修改对 ZWRT 从光猫最多重发 10 次，对其他 agent 最多 3 次。以前只通知一次，错过的从光猫会一直用旧名称，直到主光猫的 `zmeshd` 重启。
@@ -203,6 +205,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 - [#498](https://github.com/fxfall/ZWRT/pull/498) 对称 GPON 实验开关默认关闭。仍需 2.488 Gbit/s 对称从光猫验证注册及实际通信。
 - [#723](https://github.com/fxfall/ZWRT/pull/723) 修正 Prism 的 DNS 服务器引用，[#724](https://github.com/fxfall/ZWRT/pull/724) 修正 NPU 的 FDB 通知路径。
 - [#736](https://github.com/fxfall/ZWRT/pull/736) 精简重复的 EPON 日志，[#737](https://github.com/fxfall/ZWRT/pull/737) 在主网更新时保留 AC 管理的无线配置，[#741](https://github.com/fxfall/ZWRT/pull/741) 修正 NTFS3 和 VFAT 自动挂载时的中文文件名。
+- [#745](https://github.com/fxfall/ZWRT/pull/745) 在 WDS 回程角色改变时重新下发配置，避免让访客和 IoT 网络承担回程。
 
 ## 实测状态
 
