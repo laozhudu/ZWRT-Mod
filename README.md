@@ -16,14 +16,16 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 | 中兴 G100P / G100S-17N3（512 MiB 闪存） | Full / Lite | Full：同上；Lite：用网线接主光猫的 Mesh 从节点。PON 口按光模块资料收不到 ZWRT 主光猫的光（1490 nm），预计不能当光纤从光猫 | [ZWRT-G100P-17N3](https://github.com/vhu231/ZWRT-G100P-17N3) | [`v2026.12.29-2d7fe85ee1-g100p`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.29-1144-2d7fe85ee1-g100p)（只有 G100P 的 Full 实机跑过；Lite 和 G100S 没有） |
 | 中兴 F7005MV3（移动版 `vid=5`，无 Wi-Fi） | Full / Lite（测试） | Full 用于光猫或路由，Lite 用于桥接。两者都没有 Mesh 和 FTTR 主光猫功能 | [ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3) | [`v2026.12.22-9b4cc0b9ba-f7005mv3`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.22-1038-9b4cc0b9ba-f7005mv3)（已在运营商华为 XG-PON OLT 下实测） |
 
+**12 月 30 日测试版**　[G7615AV5 `be86e0b9d7`](https://github.com/vhu231/ZWRT-G7615AV5/releases/tag/v2026.12.30-be86e0b9d7)（[更新日志](changelog/v2026.12.30-be86e0b9d7.md)）和 [G100P / G100S-17N3 `bc1b029432`](https://github.com/vhu231/ZWRT-G100P-17N3/releases/tag/v2026.12.30-bc1b029432)（[更新日志](changelog/v2026.12.30-bc1b029432.md)）。使用外接硬盘的用户升级前请先备份，注意更新日志里的中文文件名兼容性提示。
+
 - **G7615AV5 和 G100P 的 Full 与 Lite** 在首次开机时使用不同的默认设置。Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent：G7615AV5 插光纤自动入网；接普通 LAN 口（网线回程）时，需要先在主光猫上打开配对窗口（见下文 Mesh 一节）。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
 - **F7005MV3 Lite** 保留光口管理、硬件转发、LuCI 和在线更新，移除 NAS、VPN 工具、SQM 和代理等应用。桥接端口、VLAN 和光口参数需按线路配置。首次切换版本类型请先备份配置和光口参数，使用同机型镜像手动升级并取消保留配置。一键刷机仍使用 Full。
 - G7615AV5 的发布固件不含 `cpufreq` / `luci-app-cpufreq`；各版本实际包含的软件包以 Release 附带的 `.manifest` 为准。
-- 本仓库 Releases 只放固件、过渡镜像和 G100P 的 zttl 套件。G7615AV5 和 F7005MV3 的机型仓库 Release 另附刷机工具（BootWeb / bootweb 救砖镜像、开 Telnet 工具）。
+- 各版附件以对应的 Release 为准。测试版可能另附诊断工具。过渡镜像、首次安装工具和救砖说明请按机型到对应仓库核对。
 
 ### 上游新增的机型
 
-下面几台机型的支持来自上游。**ZWRT-Mod 不为它们单独发布固件，也没有测试过**，状态以 [README.origin.md](README.origin.md) 和上游仓库为准。
+下面几台机型的支持来自上游。部分机型随 GitHub Actions 提供测试包，未在对应硬件上验证。请对照 [README.origin.md](README.origin.md) 和上游仓库确认支持范围。
 
 | 机型 | 平台 | 说明 |
 | :--- | :--- | :--- |
@@ -177,6 +179,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 - 上游已合入板级支持（设备树、`zte-wlan-caldata` 提取 MT7993 校准数据、`u-boot-env` 只读），但没有出镜像。ZWRT-Mod 出 Full / Lite 镜像，并补上 FTTR 主光猫（UX3326S、ZX279201 板级 GPIO）、MT7993 WOE 和 Lite 的级联 OLT 模式。
 - **引导环境只读**：运行中的固件不写 `bootcmd`，只在迁移时写一次，没有双槽自动回滚。
+- [12 月 30 日的 G100P 测试版](changelog/v2026.12.30-bc1b029432.md) 可以在保留配置后补齐缺失的读取映射。限兼容版本 2.0 的 464 MiB 单系统 UBI 布局。遇到救援引导或读取告警时先核对，勿强制升级。
 - **迁移套件**（`zte-g100-migrate`）：过渡 initramfs、安装 / 恢复脚本和严格白名单的写闪存助手 `zwrt-nandblk`。没有实机跑过。
 
 ### G7615AV5 的 CPU 频率
@@ -193,20 +196,24 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 2026-12-24 和 25 日又合入：MT7916 接收卡住时改走软件重排（#482）、G100P / G100S-17N3 的 WOE（#483）、接收默认用原厂设置（#521）、无线回程（#523）、从机页面的角色文字（#524）、从机射频设置与实际状态（#543）、MIB 同步值为 0 时不重复下发（#558）、CCI 自动频率上限 688 MHz（#561）、访客网络名单（#571）、漫游引导（#572）、连接跟踪辅助模块与超时（#573）、IPTV 组播（#574）、硬件转发校验和（#575）、Wi-Fi 硬件转发的 BSS 编号（#576）、网口 MAC 寄存器与重新协商（#577，RTL8372N 机型那一处未合）、光猫机型的温控（#578，上游改为 85 ℃ 起逐级降频）、环路检测（#579，改为可选包，默认不装）、2.4G 重连后卡在低速（#584）、硬件转发跟随客户端换口（#585）、访客网络上传走硬件（#594）、千兆口响应对端的流控暂停帧（#596）、AV5 部分批次的上行接收默认用原厂参数（#598）。
 
-### 正在提交给上游的改动
+2026-12-26 上游合入了[从光猫失光后在数秒内判断离线并报告原因](https://github.com/fxfall/ZWRT/commit/dd13629d1c85fd964d7eb20966fd2c274d3466d5)（#569）和[从校准文件读取 UX3326 温度补偿](https://github.com/fxfall/ZWRT/commit/eba564e7987abdd68d4a528d45b53b872abc17b9)（#570）。
 
-已提交、还没有合并：对等 GPON 开关（#498，等真机验证）、没有光的从光猫几秒内判离线（#569）、UX3326 光模块温度补偿（#570）。
+### 等待上游评审的改动
+
+- [#498](https://github.com/fxfall/ZWRT/pull/498) 对称 GPON 实验开关默认关闭。仍需 2.488 Gbit/s 对称从光猫验证注册及实际通信。
+- [#723](https://github.com/fxfall/ZWRT/pull/723) 修正 Prism 的 DNS 服务器引用，[#724](https://github.com/fxfall/ZWRT/pull/724) 修正 NPU 的 FDB 通知路径。
+- [#736](https://github.com/fxfall/ZWRT/pull/736) 精简重复的 EPON 日志，[#737](https://github.com/fxfall/ZWRT/pull/737) 在主网更新时保留 AC 管理的无线配置，[#741](https://github.com/fxfall/ZWRT/pull/741) 修正 NTFS3 和 VFAT 自动挂载时的中文文件名。
 
 ## 实测状态
 
-台架有两组：
+最近一次台架验证使用以下两组设备。各次测试的机型和版本以更新日志为准。
 
-- **AV5 组**：G7615AV5 Full 主光猫，下挂 G7615AV5 Lite 和一台原厂中兴 G1615。
+- **AV5 组**　G7615AV5 Full 主光猫，下挂 G7615AV5 Lite、原厂中兴 G1615 和 PT9500-H10-G-C。
 - **G100P 组**：G100P-17N3 Full 主光猫，下挂 G7615AV5 Lite。
 
-另有 F7005MV3 接运营商华为 XG-PON OLT。
+F7005MV3 的运营商华为 XG-PON OLT 实测来自此前的 Full 正式版，未覆盖本次 Lite。
 
-当前版本 `v2026.12.29-2d7fe85ee1` 只抽查了改动过的部分，结果见[更新日志](changelog/v2026.12.29-2d7fe85ee1.md)。下面是 `v2026.12.23-facb2be91b` 的完整结果。
+正式版 `v2026.12.29-2d7fe85ee1` 只抽查了改动过的部分，结果见[更新日志](changelog/v2026.12.29-2d7fe85ee1.md)。下面是 `v2026.12.23-facb2be91b` 的完整结果。
 
 ### `v2026.12.23-facb2be91b` 的实测结果
 
