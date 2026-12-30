@@ -2,8 +2,8 @@
 
 ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支的增强分支，重点在 **FTTR 主从组网**（ZWRT 自己做迷你 OLT 主光猫和从光猫）、**Mesh**、**NPU / Wi-Fi 硬件转发**和几台机型的移植。固件在本仓库 [Releases](https://github.com/vhu231/ZWRT-Mod/releases) 发布，再同步到各机型仓库。
 
-- **上游原说明**：[README.origin.md](README.origin.md)。编译方法、支持机型、通用功能、PPU 槽位和调试接口都看那里。该文件是上游 `7de14a2cae` 的 README 原文，最新版请看[上游仓库](https://github.com/fxfall/ZWRT#readme)。
-- **当前上游基线**：已合入上游 `next` 的 `af142b2aeb`（内核 7.3.11）。各机型正式版对应的基线以各自更新日志为准。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
+- **上游原说明**：[README.origin.md](README.origin.md)。编译方法、支持机型、通用功能、PPU 槽位和调试接口都看那里。该文件是上游 `264fa5e7b4` 的 README 原文，最新版请看[上游仓库](https://github.com/fxfall/ZWRT#readme)。
+- **当前上游基线**：已合入上游 `next` 的 `264fa5e7b4`（内核 7.3.11）。各机型正式版对应的基线以各自更新日志为准。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
 - **哪些测过、哪些没有**：见[实测状态](#实测状态)和[已知风险](#已知风险)，每个版本的细节以[更新日志](changelog)里的验证表为准。
 - **更新日志**：每个版本一个文件，都在 [`changelog/`](changelog)；Release 页只放固件下载和必看的提醒。
 - 本页只写 ZWRT-Mod 在上游之上的改动。以前写在 README 里的细节（组播来源对照表、4-Bulk DDR 与 FAST_STAT、FTTR 伴随口 lan1 的队列、PPU 槽位分配等）见[旧版 README](https://github.com/vhu231/ZWRT-Mod/blob/86eb748cca/README.md) 和 [`docs/`](docs)。
@@ -32,7 +32,10 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 | CMDC HX5-FM1Pro（移动版 `vid=155`） | ZX279132 | 上游 #350 |
 | 创维 Skyworth SK-D840L（电信版 `vid=5` / TDY0A） | ZX279133 | 上游 #408 |
 | 中兴 ZXHN G1615（移动版 `vid=57`） | ZX279133 | 上游 #514；上游只从内存启动验证过，没有 FTTR 主光猫功能 |
-| 中兴 ZXHN F7615TV3（电信版 `vid=142`） | ZX279133 | 上游 #595，测试中；Wi-Fi 要用原机导出的校准数据 |
+| 中兴 ZXHN F7615TV3（电信版 `vid=142`） | ZX279133 | 上游 #595、#733。按原厂 `parameter tags` 分区选 2 MiB 的 `zte_f7615tv3` 或 4 MiB 的 `zte_f7615tv3-4m`。两种布局不可互刷，先备份本机 Wi-Fi 校准数据。 |
+| 中兴 ZXHN G301（`vid=163`） | ZX279132 | 上游 #735 调整 Mesh 软件包及面板灯。 |
+| 中兴 ZXHN G100（`vid=75`，512 MiB 闪存） | ZX279132 | `zte_g100` 使用 4 KiB 页、256 KiB 擦除块的布局。与 G100P-17N3 不能互刷。 |
+| 中国移动 FXM6000 | ZX279133 | 上游 #738 按启动模式选择并行 NAND 或 SPI-NAND。SPI-NAND 分支尚未在本项目的真机上验收。 |
 | 中兴 ZXHN Z500 | ZX279128 | 上游 #401、#416，部分可用 |
 | 中兴 F4610U / F7610U / F7610M0 | ZX279131 | 上游 #346；只有从内存启动的 initramfs，原厂闪存只读；上游 README 的机型表没有列出 |
 
