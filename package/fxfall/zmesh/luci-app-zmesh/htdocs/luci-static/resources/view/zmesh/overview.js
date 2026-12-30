@@ -1632,8 +1632,8 @@ return view.extend({
 
 		return E('div', { 'class': 'zmesh-root' }, [
 			d.fttr_unbound ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, fttrAgent ? _('FTTR automatic adoption is paused after a manual unbind or after Mesh was switched off here. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master.') :
-					_('Automatic joining is paused, because this device was unbound from the FTTR master or Mesh was switched off here. To allow it again, click “Resume Automatic Join”, switch Mesh from off to on in Quick Setup, or save Quick Setup with Mesh on and “Agent Node” as the node role.')),
+				E('span', {}, [ fttrAgent ? _('FTTR automatic adoption is paused after a manual unbind or after Mesh was switched off here. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master.') :
+					_('Automatic joining is paused, because this device was unbound from the FTTR master or Mesh was switched off here. To allow it again, click “Resume Automatic Join”, switch Mesh from off to on in Quick Setup, or save Quick Setup with Mesh on and “Agent Node” as the node role.') ]),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 					E('button', {
 						'type': 'button',

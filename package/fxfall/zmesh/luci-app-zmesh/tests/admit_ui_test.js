@@ -51,12 +51,14 @@ const EVIL = '<img src=x onerror=alert(1)>', MAC = '02:00:00:00:00:81';
 	const adopted = { ...agent, fttr_agent: true };
 	for (const enabled of [ false, true ]) {
 		r = render([], { ...adopted, enabled });
-		check(r.html.includes('Running · zmesh-agent'), 'FTTR agent is running with enabled=' + enabled);
+		check(r.text.includes('Running · zmesh-agent') && !r.html.includes('Running · zmesh-agent'),
+			'FTTR agent running label is text with enabled=' + enabled);
 		check(!r.actions.includes(join) && r.actions.filter(s => s === unbind).length === 1,
 			'FTTR agent can unbind without a zmeshd pairing button, enabled=' + enabled);
 	}
 	r = render([], { ...adopted, service_running: false });
-	check(r.html.includes('Not running · zmesh-agent'), 'stopped FTTR agent is not starting zmeshd');
+	check(r.text.includes('Not running · zmesh-agent') && !r.html.includes('Not running · zmesh-agent'),
+		'stopped FTTR agent is not starting zmeshd');
 	r = render([], { ...adopted, enabled: false, fttr_unbound: true, service_running: false });
 	check(r.actions.includes('Resume Automatic Join'), 'explicitly paused FTTR agent can resume');
 	check(render([], { ...agent, fttr_unbound: true, enabled: false }).actions.includes('Resume Automatic Join'),
@@ -66,7 +68,8 @@ const EVIL = '<img src=x onerror=alert(1)>', MAC = '02:00:00:00:00:81';
 	check(!render([], adopted).html.some(t => t.includes('FTTR Optical Cascade')), 'no cascade hint for ordinary FTTR agents');
 	check(!render([ { node_id: MAC, need_admit: true } ], adopted).btns.length,
 		'a stale node list cannot offer controller-side admission after FTTR adoption');
-	check(render([], { enabled: false }).html.includes('Disabled'), 'disabled controller stays disabled');
+	r = render([], { enabled: false });
+	check(r.text.includes('Disabled') && !r.html.includes('Disabled'), 'disabled controller stays disabled');
 	view.refresh = () => refreshed++;
 	for (const mode of [ 'agent_onboard', 'wps' ]) {
 		let close;

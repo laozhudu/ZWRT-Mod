@@ -88,18 +88,16 @@ return view.extend({
 		var managed11s = cfg.backhaul_available !== false && !cfg.uci_mesh_backhaul;
 		var has11s = managed11s || !!cfg.uci_mesh_backhaul;
 		var bhMode = cfg.backhaul_mode || 'wired';
-		var bhOptions = [];
-		function bhOption(mode, label) {
-			bhOptions.push(E('option', { 'value': mode, 'selected': bhMode === mode ? 'selected' : null }, label));
-		}
+		var bhOptions = [ [ 'wired', _('Wired Backhaul Only') ] ];
 		if (managed11s)
-			bhOption('auto', _('Wired first; auto-failover to wireless backhaul'));
-		bhOption('wired', _('Wired Backhaul Only'));
+			bhOptions.unshift([ 'auto', _('Wired first; auto-failover to wireless backhaul') ]);
 		if (has11s)
-			bhOption('wireless', _('Wireless Backhaul Only (802.11s)'));
+			bhOptions.push([ 'wireless', _('Wireless Backhaul Only (802.11s)') ]);
 		else if (dash.has_local_wifi !== false || bhMode !== 'wired')
-			bhOption(bhMode === 'wireless' ? 'wireless' : 'auto', _('Allow EasyMesh WDS backhaul'));
-		var bhModeSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, bhOptions);
+			bhOptions.push([ bhMode === 'wireless' ? 'wireless' : 'auto', _('Allow EasyMesh WDS backhaul') ]);
+		var bhModeSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, bhOptions.map(function(opt) {
+			return E('option', { 'value': opt[0], 'selected': bhMode === opt[0] ? 'selected' : null }, [ opt[1] ]);
+		}));
 		var bhHint;
 		if (managed11s)
 			bhHint = _('Wireless backhaul moves the 5G radio of the controller to this channel, and that of a node while it needs it. A move never starts a radar check, so 160 MHz may become 80 MHz; to keep 160 MHz, set the 5G radio itself to this channel. A node must have been connected by cable or fibre once to get the key.');
@@ -528,8 +526,8 @@ return view.extend({
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zmesh/quick') }, _('Go to Enable Mesh'))
 			]) : '',
 			isAgent ? E('div', { 'class': 'zmesh-banner' }, [
-				E('span', {}, dash.fttr_agent ? _('This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller.') :
-					_('Currently in Agent mode; roaming, schedule, and access control policies are synced by the controller.'))
+				E('span', {}, [ dash.fttr_agent ? _('This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller.') :
+					_('Currently in Agent mode; roaming, schedule, and access control policies are synced by the controller.') ])
 			]) : '',
 			E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [
@@ -588,7 +586,7 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Beacon Interval (40~1000 ms)')), beaconIntIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Backhaul Link Policy')), bhModeSel ]),
 					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Wireless Backhaul Channel')), bhChSel ]) : '',
-					E('p', { 'class': 'zmesh-sub' }, bhHint),
+					E('p', { 'class': 'zmesh-sub' }, [ bhHint ]),
 					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Mesh ID')), meshIdIn ]) : '',
 					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Key')), meshKeyIn ]) : '',
 					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Min Join RSSI')), meshRssiIn ]) : '',

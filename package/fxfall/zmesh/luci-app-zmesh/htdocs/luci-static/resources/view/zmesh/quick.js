@@ -43,7 +43,7 @@ return view.extend({
 				E('div', { 'class': 'zmesh-banner' }, [
 					E('span', {}, _('This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller.')),
 					E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zmesh/overview') },
-						dash.fttr_unbound ? _('Resume Automatic Join') : _('Mesh Network Overview'))
+						[ dash.fttr_unbound ? _('Resume Automatic Join') : _('Mesh Network Overview') ])
 				]),
 				E('div', { 'class': 'zmesh-card' }, [
 					E('div', { 'class': 'zmesh-form' }, [ cascadeRow ]),

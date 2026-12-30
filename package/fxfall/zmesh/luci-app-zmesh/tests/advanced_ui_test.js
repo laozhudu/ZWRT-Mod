@@ -37,7 +37,7 @@ function render(cfg, dash = {}) {
 
 let page = render({ backhaul_mode: 'wired' });
 assert.deepEqual(page.options, [ 'wired', 'auto' ]);
-assert.match(page.mode.kids[1].kids, /EasyMesh WDS/);
+assert.deepEqual(page.mode.kids[1].kids, [ 'Allow EasyMesh WDS backhaul' ]);
 assert.ok(!page.mesh);
 page.mode.value = 'auto';
 page.save();
