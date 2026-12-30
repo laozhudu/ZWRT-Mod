@@ -60,6 +60,15 @@ for mod in mt7915e mt7996e; do
 	echo "$ui" > "$owner"
 	check "$mod zte_woe_en=0 wed_enable=0" "$mod wed_enable=0"
 	[ ! -e "$owner" ]
+	echo "$ui" > "$owner"
+	check "$mod zte_woe_en=off" "$mod wed_enable=N"
+	[ ! -e "$owner" ]
+	echo "$ui" > "$owner"
+	check "$mod zte-woe-en=0" "$mod wed_enable=N"
+	[ ! -e "$owner" ]
+	check "$mod wed-enable=N zte_woe_en=1" "$mod wed-enable=N"
+	check "$mod zte_woe-en=1 wed_enable=off" "$mod wed_enable=off"
+	check "$mod zte-woe_en=1" "$mod wed_enable=Y"
 	echo "manual" > "$owner"
 	check "$mod zte_woe_en=0 wed_enable=Y" "$mod wed_enable=Y"
 	[ "$(cat "$owner")" = manual ]
@@ -69,17 +78,24 @@ other zte_woe_en=1
 $mod backup_zte_woe_en=1"
 	check "$prefix zte_woe_en=0 # wed_enable=Y" "$prefix wed_enable=N # wed_enable=Y"
 
-	for opts in 'zte_woe_en=unknown' 'zte_woe_en=1 zte_woe_en=0'; do
+	echo "$ui" > "$owner"
+	for opts in 'zte_woe_en=unknown' 'zte_woe_en=1 zte_woe_en=0' \
+		'zte_woe_en=0 wed_enable=Y wed-enable=N' 'zte_woe_en=1 zte-woe-en=0' \
+		'zte_woe_en=0 wed_enable' 'zte_woe_en zte_woe_en=1' \
+		'zte_woe_en=0 wed_enable=' 'zte_woe_en=0 wed_enable=Y wed_enable=N' \
+		"zte_woe_en=0
+$mod wed_enable=Y"; do
 		echo "$mod $opts" > "$file"
 		! mt76_migrate_wed_option "$mod" "$tmp" || exit 1
 		[ "$(cat "$file")" = "$mod $opts" ]
+		[ "$(cat "$owner")" = "$ui" ]
 	done
 	(
 		echo "$mod zte_woe_en=0" > "$file"
 		sed() { return 1; }
 		! mt76_migrate_wed_option "$mod" "$tmp" || exit 1
 		[ "$(cat "$file")" = "$mod zte_woe_en=0" ]
-		set -- "$tmp/modules.d"/.mt76-wed.*
+		set -- "$tmp"/.mt76-wed.*
 		[ ! -e "$1" ]
 	)
 	rm "$file"
