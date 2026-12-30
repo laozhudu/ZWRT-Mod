@@ -136,6 +136,35 @@ function masterSwitchRaw(st) {
 	return (v == null) ? _('unset') : String(v);
 }
 
+function emptyFlowsMessage(st) {
+	var drv = st.driver || {};
+	var pond = st.pond || {};
+	var dp = st.datapath;
+	if (!dp || dp.error || !Array.isArray(dp.candidates))
+		return _('Flow details unavailable. Check zte-pond and the kernel snapshot.');
+	if (dp.source === 'kernel')
+		return _('The kernel reports no applied flows. The zte-pond candidate list is unavailable.');
+	if (Number(drv.flow_count) > 0)
+		return _('The kernel reports %d applied flows, but zte-pond returned no candidates. Refresh to compare again.').format(Number(drv.flow_count));
+	if (pond.protocol === 'omci' && /^(gpon|xgpon|xgspon)$/.test(drv.mode)) {
+		if (Number(drv.onu_state_num) === 5 && pond.channel_available === false)
+			return _('The driver reports O5, but zte-pond reports no OMCI channel. Check the daemon and its PON device.');
+		if (pond.backend_state === 'waiting_o5')
+			return _('Waiting for O5');
+	}
+	if (pond.backend_state === 'oam_discovery')
+		return _('OAM Discovery');
+	if (pond.backend_state === 'oam_auth')
+		return _('OAM Auth');
+	if (pond.backend_state === 'auth_failed')
+		return _('Auth Failed');
+	if (pond.backend_state === 'waiting_link')
+		return _('Waiting for link');
+	if (pond.channel_available === true && pond.backend_state === 'provisioning')
+		return _('Waiting for OLT OMCI/OAM provisioning to push GEM/VLAN flows...');
+	return _('No flow candidates reported yet.');
+}
+
 function snSourceLabel(src) {
 	switch (src) {
 	case 'uci': return _('UCI');
@@ -1244,13 +1273,27 @@ return view.extend({
 	},
 
 	buildFlowsCard: function(st) {
+		var drv = st.driver || {};
+		var disabled = (!masterSwitchOn(st) && !api.flagOn(drv.tx_enabled)) ||
+			drv.init_stage === 'disabled' || (st.pond && st.pond.backend_state === 'disabled');
+		// A stopped port can retain its previous kernel mappings.
+		if (disabled || drv.present === false)
+			return E('section', { 'class': 'zpon-card' }, [
+				E('div', { 'class': 'zpon-empty' },
+					disabled ? _('PON Disabled') : _('Driver Unavailable'))
+			]);
+
 		var self = this;
 		var dp = st.datapath || {};
 		var pond = st.pond || null;
 		var ctx = this.bindContext || {};
 		var baseDev = this.getPonBaseDev(st);
 		var iptvInstalled = !!(ctx.iptv ? ctx.iptv.installed : ctx.iptv_installed);
-		var flows = Array.isArray(dp.candidates) ? dp.candidates : [];
+		var available = !dp.error && Array.isArray(dp.candidates);
+		var flows = available ? dp.candidates : [];
+		var subtitle = !available ? '' : (dp.source === 'kernel'
+			? _('Kernel flow snapshot (%d entries)').format(flows.length)
+			: _('Flow candidates from zte-pond (%d entries)').format(flows.length));
 
 		var derivedVids = [];
 		flows.forEach(function(f) {
@@ -1404,7 +1447,7 @@ return view.extend({
 					]);
 				}))
 			])
-		]) : E('div', { 'class': 'zpon-empty' }, _('Waiting for OLT OMCI/OAM provisioning to push GEM/VLAN flows...'));
+		]) : E('div', { 'class': 'zpon-empty' }, emptyFlowsMessage(st));
 
 		var drvMode = String((st.driver && st.driver.mode) || '').toLowerCase();
 		var isEponMode = drvMode.indexOf('epon') !== -1;
@@ -1418,7 +1461,7 @@ return view.extend({
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
 					E('h3', { 'class': 'zpon-card-title' }, flowsTitle),
-					E('div', { 'class': 'zpon-card-sub' }, _('Active OLT-pushed datapath mappings (%d entries) · One-click WAN, IPTV & optical bridge binding').format(flows.length))
+					subtitle ? E('div', { 'class': 'zpon-card-sub' }, subtitle) : ''
 				]),
 				oltVlans ? api.pill('info', _('OLT VLANs: %s').format(oltVlans)) : ''
 			])

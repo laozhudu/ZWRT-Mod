@@ -37,3 +37,53 @@ const detail = status.buildL2BridgeCard(state);
 assert.match(detail, /257 \/ Q1/);
 assert.match(detail, /50 \(4000B\) \/ 75 \(6000B\)/);
 console.log('PASS PON per-slave unknown, bridge FDB totals and per-GEM counters');
+
+status.bindContext = { pon_dev: 'pon' };
+const empty = { count: 0, candidates: [] };
+const driver = { mode: 'xgpon', present: true, onu_state_num: 5, flow_count: 0 };
+const pond = { protocol: 'omci', backend_state: 'provisioning', channel_available: false };
+const sample = { driver, pond, master_switch: { enabled: true }, datapath: empty };
+const flows = overrides => status.buildFlowsCard({ ...sample, ...overrides });
+for (const mode of ['gpon', 'xgpon', 'xgspon']) {
+	const card = flows({ driver: { ...driver, mode } });
+	assert.match(card, /reports O5.*no OMCI channel/);
+	assert.doesNotMatch(card, /Waiting for OLT/);
+}
+for (const datapath of [null, {}, { ...empty, error: 'datapath_unavailable' }]) {
+	const card = flows({ datapath });
+	assert.match(card, /Flow details unavailable/);
+	assert.doesNotMatch(card, /Waiting for OLT|0 entries/);
+}
+assert.match(flows({ pond: { ...pond, channel_available: true } }), /Waiting for OLT/);
+assert.match(flows({ pond: { ...pond, channel_available: true, backend_state: 'auth_failed' } }), /Auth Failed/);
+assert.match(flows({ pond: null }), /No flow candidates reported yet/);
+assert.match(flows({ master_switch: { enabled: false } }), /PON Disabled/);
+assert.match(flows({ driver: { present: false } }), /Driver Unavailable/);
+assert.match(flows({ driver: { ...driver, flow_count: 2 } }), /kernel reports 2 applied flows/);
+assert.match(flows({ driver: { ...driver, onu_state_num: 2 }, pond: { ...pond, backend_state: 'waiting_o5' } }), /Waiting for O5/);
+assert.match(flows({ driver: { ...driver, mode: 'epon' }, pond: { protocol: 'oam', backend_state: 'oam_discovery' } }), /OAM Discovery/);
+assert.doesNotMatch(flows({ driver: { ...driver, mode: '10gepon' } }), /no OMCI channel/);
+assert.match(flows({ pond: null, datapath: { ...empty, source: 'kernel' } }), /Kernel flow snapshot.*no applied flows/);
+const mapping = { alloc_id: 420, gem_id: 1100, uni_vid: 33, ani_vid: 61,
+	vlan_act_str: 'translate', pbit_mask: null, aes_enable: true };
+const kernel = flows({ pond: null, datapath: { source: 'kernel', count: 1, candidates: [mapping] } });
+assert.match(kernel, /Kernel flow snapshot.*420.*1100.*33.*61.*TRANSLATE\|-\|AES-128.*Bind WAN/);
+assert.doesNotMatch(kernel, /Waiting for OLT|Any/);
+// The stop ioctl leaves mappings in memory. Do not offer to bind them.
+for (const source of ['kernel', 'pond']) {
+	for (const [override, expected] of [
+		[{ master_switch: { enabled: false } }, /PON Disabled/],
+		[{ driver: { ...driver, init_stage: 'disabled' } }, /PON Disabled/],
+		[{ pond: { ...pond, backend_state: 'disabled', vlan_ids: [61] } }, /PON Disabled/],
+		[{ driver: { ...driver, present: false } }, /Driver Unavailable/]
+	]) {
+		const card = flows({ pond: { ...pond, vlan_ids: [61] },
+			datapath: { source, count: 1, candidates: [mapping] }, ...override });
+		assert.match(card, expected);
+		assert.doesNotMatch(card, /Bind WAN|OLT VLANs|Provisioned|1100|420|1 entries/);
+	}
+}
+assert.doesNotMatch(flows({ master_switch: { enabled: false }, driver: { ...driver, tx_enabled: true } }), /PON Disabled/);
+const held = { ...mapping, multicast: true, held: true, pbit_mask: 255 };
+assert.match(flows({ datapath: { count: 1, candidates: [held] } }), /Flow candidates from zte-pond.*Multicast.*Held.*Any/);
+console.log('PASS PON O5, daemon status, unavailable, empty and populated flow snapshots');
