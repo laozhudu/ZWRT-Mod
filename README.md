@@ -3,20 +3,21 @@
 ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支的增强分支，重点在 **FTTR 主从组网**（ZWRT 自己做迷你 OLT 主光猫和从光猫）、**Mesh**、**NPU / Wi-Fi 硬件转发**和几台机型的移植。固件在本仓库 [Releases](https://github.com/vhu231/ZWRT-Mod/releases) 发布，再同步到各机型仓库。
 
 - **上游原说明**：[README.origin.md](README.origin.md)。编译方法、支持机型、通用功能、PPU 槽位和调试接口都看那里。该文件是上游 `7de14a2cae` 的 README 原文，最新版请看[上游仓库](https://github.com/fxfall/ZWRT#readme)。
-- **当前上游基线**：已合入上游 `next` 的 `0202a35d50`（内核 7.3.11）；F7005MV3 这次没有新版，它的固件仍基于 `dcf957a0c4`。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
+- **当前上游基线**：已合入上游 `next` 的 `0202a35d50`（内核 7.3.11）。各机型正式版对应的基线以各自更新日志为准。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
 - **哪些测过、哪些没有**：见[实测状态](#实测状态)和[已知风险](#已知风险)，每个版本的细节以[更新日志](changelog)里的验证表为准。
 - **更新日志**：每个版本一个文件，都在 [`changelog/`](changelog)；Release 页只放固件下载和必看的提醒。
 - 本页只写 ZWRT-Mod 在上游之上的改动。以前写在 README 里的细节（组播来源对照表、4-Bulk DDR 与 FAST_STAT、FTTR 伴随口 lan1 的队列、PPU 槽位分配等）见[旧版 README](https://github.com/vhu231/ZWRT-Mod/blob/86eb748cca/README.md) 和 [`docs/`](docs)。
 
 ## 支持机型与固件
 
-| 机型 | 固件 | 用途 | 机型仓库（刷机工具、教程） | 最新 Release |
+| 机型 | 固件 | 用途 | 机型仓库（刷机工具、教程） | 最新正式版 |
 | :--- | :--- | :--- | :--- | :--- |
-| 中兴 G7615AV5（移动版 `vid=104`） | Full / Lite | Full：FTTR 主光猫 + Mesh 控制器；Lite：FTTR 从光猫，光纤零配置入网 | [ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) | [`v2026.12.27-3cba3b9270`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.27-1628-3cba3b9270) |
-| 中兴 G100P / G100S-17N3（512 MiB 闪存） | Full / Lite | Full：同上；Lite：用网线接主光猫的 Mesh 从节点。PON 口按光模块资料收不到 ZWRT 主光猫的光（1490 nm），预计不能当光纤从光猫 | [ZWRT-G100P-17N3](https://github.com/vhu231/ZWRT-G100P-17N3) | [`v2026.12.27-3cba3b9270-g100p`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.27-1628-3cba3b9270-g100p)（只有 G100P 的 Full 实机跑过；Lite 和 G100S 没有） |
-| 中兴 F7005MV3（移动版 `vid=5`，无 Wi-Fi） | Full | 普通光猫 / 路由（不装 Mesh，没有 FTTR 主光猫功能） | [ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3) | [`v2026.12.22-9b4cc0b9ba-f7005mv3`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.22-1038-9b4cc0b9ba-f7005mv3)（已在运营商华为 XG-PON OLT 下实测） |
+| 中兴 G7615AV5（移动版 `vid=104`） | Full / Lite | Full：FTTR 主光猫 + Mesh 控制器；Lite：FTTR 从光猫，光纤零配置入网 | [ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) | [`v2026.12.29-2d7fe85ee1`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.29-1144-2d7fe85ee1) |
+| 中兴 G100P / G100S-17N3（512 MiB 闪存） | Full / Lite | Full：同上；Lite：用网线接主光猫的 Mesh 从节点。PON 口按光模块资料收不到 ZWRT 主光猫的光（1490 nm），预计不能当光纤从光猫 | [ZWRT-G100P-17N3](https://github.com/vhu231/ZWRT-G100P-17N3) | [`v2026.12.29-2d7fe85ee1-g100p`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.29-1144-2d7fe85ee1-g100p)（只有 G100P 的 Full 实机跑过；Lite 和 G100S 没有） |
+| 中兴 F7005MV3（移动版 `vid=5`，无 Wi-Fi） | Full / Lite（测试） | Full 用于光猫或路由，Lite 用于桥接。两者都没有 Mesh 和 FTTR 主光猫功能 | [ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3) | [`v2026.12.22-9b4cc0b9ba-f7005mv3`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.22-1038-9b4cc0b9ba-f7005mv3)（已在运营商华为 XG-PON OLT 下实测） |
 
-- **Full 与 Lite** 的区别在机型仓库的首次开机默认设置：Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent：G7615AV5 插光纤自动入网；接普通 LAN 口（网线回程）时，需要先在主光猫上打开配对窗口（见下文 Mesh 一节）。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
+- **G7615AV5 和 G100P 的 Full 与 Lite** 在首次开机时使用不同的默认设置。Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent：G7615AV5 插光纤自动入网；接普通 LAN 口（网线回程）时，需要先在主光猫上打开配对窗口（见下文 Mesh 一节）。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
+- **F7005MV3 Lite** 保留光口管理、硬件转发、LuCI 和在线更新，移除 NAS、VPN 工具、SQM 和代理等应用。桥接端口、VLAN 和光口参数需按线路配置。首次切换版本类型请先备份配置和光口参数，使用同机型镜像手动升级并取消保留配置。一键刷机仍使用 Full。
 - G7615AV5 的发布固件不含 `cpufreq` / `luci-app-cpufreq`；各版本实际包含的软件包以 Release 附带的 `.manifest` 为准。
 - 本仓库 Releases 只放固件、过渡镜像和 G100P 的 zttl 套件。G7615AV5 和 F7005MV3 的机型仓库 Release 另附刷机工具（BootWeb / bootweb 救砖镜像、开 Telnet 工具）。
 
@@ -95,7 +96,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 - **LOID 认证**（主光猫侧，可选，默认不启用）：四种模式 `legacy`（不查）、`accept_any`、`loid`、`loid_pw`。ZWRT 从光猫打开 `pon.main.fttr_slave` 后才会上报 FTTR 的 LOID，自动入网时会自动打开。没有通过的从光猫只保留 OMCI 管理通道，之后按逐渐加长的间隔重试；因 LOID 重复被拒的，占用者离线后马上重试（没有实机测过）。LOID 密码不在日志、ubus 状态和 LuCI 里显示，页面留空表示保留原值。
   - 原厂从光猫没有配置 LOID 时上报空值，`loid` / `loid_pw` 会拒绝它；有这类从光猫时请用 `legacy` 或 `accept_any`。
 - **开关跟随**：用 uci 改 FTTR、PON 或 Mesh 的开关后执行 `reload_config`，相关服务会跟着启停。以前关掉之后，用 uci 再打开不会生效。
-- **未知参数**：`zte-fttrd`、`zte-pond`、`zte-auditd`、`lumend`、`zte-iptv-msd` 遇到不认识的参数（包括 `--help`）只打印用法就退出。`v2026.12.22-9b4cc0b9ba` 及更早的固件（包括 F7005MV3 现在用的）会再启动一个守护进程，**请不要在那些版本上试**。
+- **未知参数**：`zte-fttrd`、`zte-pond`、`zte-auditd`、`lumend`、`zte-iptv-msd` 遇到不认识的参数（包括 `--help`）只打印用法就退出。`v2026.12.22-9b4cc0b9ba` 及更早的固件（包括 F7005MV3 的上述正式版）会再启动一个守护进程，**请不要在那些版本上试**。
 - **YHTC 从光猫光功率修正**（`zte_fttr.global.onu_optical_fix`，默认开，已合入上游 #390）：部分 YHTC GPON ONU 在 OMCI 里按 dBuW 上报收发光功率（比实际高 30 dB），只对已知厂商、且数值在 dBm 下不可能时减 30 dB，其他 ONU 不改；LuCI 标出修正过的值，悬停显示原始值。修正后的显示没有实机核对过。
 
 ### FTTR 主光猫的硬件转发
