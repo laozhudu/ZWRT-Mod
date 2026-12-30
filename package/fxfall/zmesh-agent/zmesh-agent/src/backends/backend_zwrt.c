@@ -25,7 +25,8 @@
 #include <linux/ioctl.h>
 #endif
 
-#define ZWRT_MAX_IFACES 16U
+/* Leave the original local interface budget available alongside every AC slot. */
+#define ZWRT_MAX_IFACES (16U + ZMESH_MAX_RADIOS * ZMESH_WIRE_MAX_AC_VAPS)
 #define ZWRT_MAX_BSS    (1U + ZMESH_MAX_EXTRA_BSS)
 #define ZWRT_MAX_RANGES 4U
 
@@ -98,7 +99,8 @@ struct zwrt_live {
 struct zwrt_iface_cfg {
 	char uci_name[32];
 	char device[24];
-	char network[24];
+	bool network_seen;
+	bool non_lan;
 	char mode[16];
 	char ssid[36];
 	char encryption[24];
@@ -124,6 +126,7 @@ static bool     g_root_commands;   /* host test: run commands in a root prefix *
 /* Off-stack scratch buffers to stay far below -Wframe-larger-than=1536 */
 static struct zwrt_radio_cfg g_radios[ZMESH_MAX_RADIOS];
 static struct zwrt_iface_cfg g_ifaces[ZWRT_MAX_IFACES];
+static size_t g_n_ifaces;
 static char g_file_buf[16384];
 static char g_out_buf[16384];
 static char g_cmd_buf[65536];
@@ -296,7 +299,9 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 	*n_radios = 0U;
 	*n_ifaces = 0U;
 	memset(g_radios, 0, sizeof(g_radios));
-	memset(g_ifaces, 0, sizeof(g_ifaces));
+	/* Only the previously populated entries need clearing between probes. */
+	memset(g_ifaces, 0, g_n_ifaces * sizeof(g_ifaces[0]));
+	g_n_ifaces = 0U;
 
 	build_path(path, sizeof(path), "/etc/config/wireless");
 	fp = fopen(path, "r");
@@ -334,6 +339,17 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			} else {
 				cur_kind = 0;
 			}
+			continue;
+		}
+		/* UCI exports a single network as either a scalar or a list.
+		 * Missing network keeps the legacy default. Multiple networks
+		 * must never receive the main LAN profile or its MAC policy. */
+		if (cur_kind == 2 && ic > 0U && strcmp(tok2, "network") == 0 &&
+		    (strcmp(tok1, "option") == 0 || strcmp(tok1, "list") == 0)) {
+			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
+
+			vi->non_lan = vi->network_seen || (rest[0] && strcmp(rest, "lan") != 0);
+			vi->network_seen = true;
 			continue;
 		}
 		if (strcmp(tok1, "list") == 0) {
@@ -375,8 +391,6 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
 			if (strcmp(tok2, "device") == 0)
 				(void)snprintf(vi->device, sizeof(vi->device), "%.23s", rest);
-			else if (strcmp(tok2, "network") == 0)
-				(void)snprintf(vi->network, sizeof(vi->network), "%.23s", rest);
 			else if (strcmp(tok2, "mode") == 0)
 				(void)snprintf(vi->mode, sizeof(vi->mode), "%.15s", rest);
 			else if (strcmp(tok2, "ssid") == 0)
@@ -405,6 +419,7 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 	}
 	fclose(fp);
 	*n_radios = rc;
+	g_n_ifaces = ic;
 	*n_ifaces = ic;
 }
 
@@ -1270,8 +1285,7 @@ static bool lookup_phy_mac(size_t idx, const char *phy, uint8_t sub, uint8_t mac
 
 static bool is_lan_ap(const struct zwrt_iface_cfg *vi)
 {
-	return vi->uci_name[0] && strcmp(vi->mode, "ap") == 0 &&
-	       (!vi->network[0] || strcmp(vi->network, "lan") == 0);
+	return vi->uci_name[0] && strcmp(vi->mode, "ap") == 0 && !vi->non_lan;
 }
 
 /* AC_VAP_PLAN owns each managed profile, even when it shares the main LAN. */
@@ -1798,7 +1812,7 @@ static bool radio_has_uplink(size_t i)
 	size_t j;
 
 	/* As configured: also while a reload has taken the interface away */
-	for (j = 0U; j < ZWRT_MAX_IFACES && !g_radios[i].disabled; ++j) {
+	for (j = 0U; j < g_n_ifaces && !g_radios[i].disabled; ++j) {
 		if (strcmp(g_ifaces[j].device, g_radios[i].uci_name) == 0 &&
 		    !g_ifaces[j].disabled && (strcmp(g_ifaces[j].mode, "sta") == 0 ||
 					      strcmp(g_ifaces[j].mode, "mesh") == 0))
@@ -2246,7 +2260,7 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			strip_quotes(rest);
 			if (strcmp(tok2, "wifi-iface") == 0) {
 				(void)snprintf(cur_sec, sizeof(cur_sec), "%.31s", rest);
-				for (i = 0U; i < ZWRT_MAX_IFACES; ++i) {
+				for (i = 0U; i < g_n_ifaces; ++i) {
 					const struct zmesh_intent_ir *vin;
 
 					if (!is_main_ap(&g_ifaces[i]) ||
@@ -3762,7 +3776,7 @@ restore_vap_filter(const char *old, const char *sec, const char *dev,
 	const char *p, *start, *src;
 	bool managed = false, ap = false, device = false, ssid = false;
 	bool network = false, marked = false;
-	unsigned int pass;
+	unsigned int pass, networks = 0U;
 
 	(void)snprintf(header, sizeof(header), "\nconfig wifi-iface '%s'\n", sec);
 	start = strstr(old, header);
@@ -3791,12 +3805,16 @@ restore_vap_filter(const char *old, const char *sec, const char *dev,
 				continue;
 			strip_quotes(val);
 			if (!pass) {
+				if (!strcmp(key, "network")) {
+					/* One list entry and a scalar select the same network. */
+					network = ++networks == 1U && !strcmp(val, net);
+					continue;
+				}
 				if (strcmp(op, "option") != 0)
 					continue;
 				if (!strcmp(key, "zmesh_managed")) managed = !strcmp(val, "1");
 				if (!strcmp(key, "mode")) ap = !strcmp(val, "ap");
 				if (!strcmp(key, "device")) device = !strcmp(val, dev);
-				if (!strcmp(key, "network")) network = !strcmp(val, net);
 				if (!strcmp(key, "ssid")) ssid = !strcmp(val, vp->ssid);
 				if (!strcmp(key, "zmesh_acl")) marked = val[0] != '\0';
 				continue;
