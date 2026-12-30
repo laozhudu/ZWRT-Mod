@@ -2148,6 +2148,31 @@ static size_t zwrt_marker_get(struct zte_pond_ctx *ctx, uint16_t tci,
  */
 #define OLT_TIME_MAX_BACKWARD_S	(24LL * 3600LL)
 #define OLT_TIME_MAX_FORWARD_S	(5LL * 365LL * 24LL * 3600LL)
+/* Once the clock came from an OLT, later corrections stay within a day */
+#define OLT_TIME_RESYNC_MAX_S	(24LL * 3600LL)
+/* tmpfs: gone at reboot, kept across restarts of zte-pond */
+#define OLT_TIME_SET_MARKER	"/var/run/zte-pond.olt-time-set"
+#ifndef ZTE_PON_BUILD_EPOCH
+#define ZTE_PON_BUILD_EPOCH	0LL
+#endif
+
+/*
+ * true when an OLT time this far from the clock may be applied. An OLT time
+ * older than the firmware build is wrong whatever the clock says. The large
+ * step (up to 5 years forward) is allowed once per boot only: after that a
+ * replaced or rogue OLT can move the clock by a day at most.
+ */
+bool zte_olt_time_offset_ok(long long olt, long long off, bool set_before,
+			    long long build_epoch)
+{
+	if (build_epoch > 0 && olt < build_epoch - OLT_TIME_MAX_BACKWARD_S)
+		return false;
+	if (off < -OLT_TIME_MAX_BACKWARD_S || off > OLT_TIME_MAX_FORWARD_S)
+		return false;
+	if (set_before && (off < -OLT_TIME_RESYNC_MAX_S || off > OLT_TIME_RESYNC_MAX_S))
+		return false;
+	return true;
+}
 
 /* The caller answers the OLT, main.c takes the link down a bit later */
 void zte_olt_reboot_request(struct zte_pond_ctx *ctx)
@@ -2198,6 +2223,8 @@ static bool olt_time_parse(const uint8_t *p, size_t len, bool utc, time_t *out)
 	       tm.tm_sec == want.tm_sec;
 }
 
+static bool olt_time_set_before;
+
 /* There is no RTC, and a bridging ONU may have no route to an NTP server */
 static void olt_time_apply(struct zte_pond_ctx *ctx, const uint8_t *p, size_t len)
 {
@@ -2211,24 +2238,39 @@ static void olt_time_apply(struct zte_pond_ctx *ctx, const uint8_t *p, size_t le
 	off = (long long)olt - (long long)now;
 	if (off > -OLT_TIME_MIN_STEP_S && off < OLT_TIME_MIN_STEP_S)
 		return;
+	/* NTP is more precise, and right even when the clock of the OLT is not */
+	if (adjtimex(&tx) >= 0 && !(tx.status & STA_UNSYNC))
+		return;
+	if (!olt_time_set_before)
+		olt_time_set_before = access(OLT_TIME_SET_MARKER, F_OK) == 0;
 	/*
 	 * Never roll the clock far backward past sysfixtime (breaks TLS/WG/cron)
 	 * nor jump far forward on a misconfigured/rogue OLT.
 	 */
-	if (off < -OLT_TIME_MAX_BACKWARD_S || off > OLT_TIME_MAX_FORWARD_S) {
+	if (!zte_olt_time_offset_ok((long long)olt, off, olt_time_set_before,
+				    ZTE_PON_BUILD_EPOCH)) {
 		zte_pond_log_event(ctx, "omci",
-				   "Ignoring out-of-range OLT time offset (%lld s)",
-				   off);
+				   "Ignoring OLT time %lld, offset %lld s (%s)",
+				   (long long)olt, off,
+				   zte_olt_time_offset_ok((long long)olt, off, false,
+							  ZTE_PON_BUILD_EPOCH) ?
+				   "clock already set from an OLT this boot" :
+				   "out of range");
 		return;
 	}
-	/* NTP is more precise, and right even when the clock of the OLT is not */
-	if (adjtimex(&tx) >= 0 && !(tx.status & STA_UNSYNC))
-		return;
 	ts.tv_sec = olt;
 	if (clock_settime(CLOCK_REALTIME, &ts) != 0) {
 		zte_pond_log_event(ctx, "omci", "Setting the clock from the OLT failed: %s",
 				   strerror(errno));
 		return;
+	}
+	if (!olt_time_set_before) {
+		int fd = open(OLT_TIME_SET_MARKER,
+			      O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+
+		if (fd >= 0)
+			close(fd);
+		olt_time_set_before = true;
 	}
 	zte_pond_log_event(ctx, "omci", "Clock set from the OLT, was off by %lld s",
 			   -off);
@@ -2618,7 +2660,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		}
 
 		mib_inc_sync(ctx);
-		if (is_datapath_me(class_id))
+		if (is_datapath_me(class_id) || class_id == 131U)
 			mark_datapath_dirty(ctx);
 		/* IP options / static address of the management host */
 		if (class_id == 134U)

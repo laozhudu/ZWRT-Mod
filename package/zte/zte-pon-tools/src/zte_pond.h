@@ -174,6 +174,7 @@ struct zte_pon_epon_info {
 #define ZTE_POND_VERSION		"2.0.0"
 #define ZTE_PON_SOCK_PATH		"/var/run/zte-pond.sock"
 #define ZTE_PON_FACTORY_CACHE		"/tmp/zte-pon-factory"
+#define ZTE_MESH_PON_LISTEN_FLAG	"/var/run/zte-mesh-pon-listen"
 #define ZTE_PON_CALIB_LOCK		"/var/lock/zte-pon-calib.lock"
 #define ZTE_PON_CALIB_STATE		"/var/run/zte-pon-calib.state"
 #define ZTE_PON_PEERS_FILE		"/etc/zte-pon-peers"
@@ -511,6 +512,13 @@ struct zte_oam_ctc_port {
 #define ZTE_OLT_REBOOT_MAX		3U
 #define ZTE_OLT_REBOOT_WINDOW_MS	(10ULL * 60ULL * 1000ULL)
 
+/*
+ * Some OLTs range the ONU again after their Reboot but never provision it,
+ * until it registers once more. Give the OLT this long in O5, that often.
+ */
+#define ZTE_OLT_REBOOT_SERVICE_MS	(60ULL * 1000ULL)
+#define ZTE_OLT_REBOOT_RETRIES		2U
+
 struct zte_olt_reboot_guard {
 	uint64_t since_ms;	/* first Reboot of the current window */
 	unsigned int count;
@@ -694,6 +702,9 @@ struct zte_pond_ctx {
 	/* OMCI Reboot or CTC ResetONU, answered but not carried out yet */
 	uint64_t olt_reboot_due_ms;	/* 0 = none */
 	struct zte_olt_reboot_guard olt_reboot_guard;
+	/* After an OMCI Reboot, until the service is back */
+	unsigned int olt_reboot_retries;	/* re-registrations left */
+	uint64_t olt_reboot_service_ms;	/* O5 without service until, 0 = not in O5 */
 	bool pon_ever_up;
 	bool led_in_use_cached;
 	uint64_t next_led_in_use_ms;
@@ -742,6 +753,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			size_t *tx_len_out);
 void zte_olt_reboot_request(struct zte_pond_ctx *ctx);
 bool zte_olt_reboot_allowed(struct zte_olt_reboot_guard *g, uint64_t now_ms);
+bool zte_olt_time_offset_ok(long long olt, long long off, bool set_before,
+			    long long build_epoch);
 size_t zte_omci_pop_avc_pdu(struct zte_pond_ctx *ctx, uint8_t dev_id,
 			    uint8_t *tx, size_t tx_cap);
 size_t zte_omci_pop_test_result_pdu(struct zte_pond_ctx *ctx,

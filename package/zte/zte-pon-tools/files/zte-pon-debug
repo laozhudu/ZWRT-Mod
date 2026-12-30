@@ -14,7 +14,6 @@ find_pon_netdev() {
 }
 PON_DEV="$(find_pon_netdev)"
 PON_SYSFS="/sys/class/net/${PON_DEV}/device"
-NPU_SDT_PARAM="/sys/module/npu/parameters/pon_sdt_wan"
 
 ensure_debugfs() {
 	if [ ! -e "$DEBUGFS_DIR/pon_status" ] && [ -d /sys/kernel/debug ]; then
@@ -53,9 +52,9 @@ mask_stream_secrets() {
 }
 
 cmd_summary() {
-	local wp="" dev
+	local wp="" dev param
 	ensure_debugfs
-	echo "=== [1] ZTE ZX279133 Native PON Status (/dev/zte-pon) ==="
+	echo "=== [1] ZTE NNP PON Status (/dev/zte-pon) ==="
 	if [ -x /usr/sbin/zte-ponctl ]; then
 		/usr/sbin/zte-ponctl status || true
 	elif [ -r "$PON_SYSFS/pon_status" ]; then
@@ -69,7 +68,11 @@ cmd_summary() {
 	mcast_gem="$(uci -q get pon.main.mcast_gem || echo auto)"
 	printf "mcast_gem    : %s\n" "${mcast_gem:-auto}"
 	printf "mgmt_vlan    : %s\n" "$(uci -q get pon.main.mgmt_vlan || echo auto)"
-	printf "pon_sdt_wan  : %s\n" "$(cat "$NPU_SDT_PARAM" 2>/dev/null || echo n/a)"
+	# Boot arguments and policy only. The live PON and bridge status is above.
+	for param in initial_mode disable_tx hw_flow_offload; do
+		[ -r "/sys/module/nnp/parameters/$param" ] || continue
+		printf "nnp.%-16s: %s\n" "$param" "$(cat "/sys/module/nnp/parameters/$param" 2>/dev/null || echo n/a)"
+	done
 	printf "enh_sec_dis  : %s\n" "$(uci -q get pon.main.disable_enhanced_security || uci -q get pon.omci.disable_enhanced_security || echo 0)"
 	printf "enh_sec_mode : %s\n" "$(uci -q get pon.main.enh_sec_mode || uci -q get pon.omci.enh_sec_mode || echo auto)"
 	if [ -x /usr/libexec/zx279133-wan-ports ]; then
@@ -128,7 +131,7 @@ cmd_collect() {
 	[ -f /etc/config/pon ] && mask_uci_secrets /etc/config/pon > "$outdir/07-uci-pon.txt"
 	[ -f /etc/config/zte-pon ] && mask_uci_secrets /etc/config/zte-pon > "$outdir/08-uci-zte-pon.txt"
 	[ -f /etc/config/network ] && sed -E "s/(option[[:space:]]+(password|private_key|preshared_key|secret|key|username)[[:space:]]+).*/\1'***REDACTED***'/" /etc/config/network > "$outdir/09-uci-network.txt" || true
-	dmesg 2>/dev/null | grep -Ei 'pon|npu|serdes|omci|xgmac|gn28|i2c' | tail -n 300 > "$outdir/10-dmesg-pon.txt" || true
+	dmesg 2>/dev/null | grep -Ei 'pon|nnp|serdes|omci|xgmac|gn28|i2c' | tail -n 300 > "$outdir/10-dmesg-pon.txt" || true
 	logread 2>/dev/null | grep -Ei 'zte-pon|pond|pppoe|wan' | tail -n 200 > "$outdir/11-logread-pon.txt" || true
 
 	tar -czf "$archive" -C /tmp "zte-pon-diag-$ts"
@@ -213,10 +216,8 @@ cmd_enh_psk() {
 cmd_wan_sdt() {
 	local wp=""
 	if [ -z "${1:-}" ]; then
-		cat "$NPU_SDT_PARAM" 2>/dev/null || echo "n/a"
 		return 0
 	fi
-	printf '%s\n' "$1" > "$NPU_SDT_PARAM"
 	if wp="$(find_wan_ports_sysfs)"; then
 		cat "$wp" || true
 	fi

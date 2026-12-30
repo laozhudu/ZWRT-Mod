@@ -208,7 +208,7 @@ static void load_sysfs_extra(const char *netdev, struct pon_sysfs_extra *ex)
 
 		if (!strcmp(line, "irq_cnt"))
 			ex->irq_cnt = (uint64_t)strtoull(eq, NULL, 0);
-		else if (!strcmp(line, "sn_burst_tx_cnt"))
+		else if (!strcmp(line, "sn_burst_tx_cnt") || !strcmp(line, "sn_burst_tx"))
 			ex->sn_burst_tx_cnt = (uint32_t)strtoul(eq, NULL, 0);
 		else if (!strcmp(line, "key_ctrl_rx"))
 			ex->key_ctrl_rx = (uint32_t)strtoul(eq, NULL, 0);
@@ -218,7 +218,7 @@ static void load_sysfs_extra(const char *netdev, struct pon_sysfs_extra *ex)
 			snprintf(ex->xgmac_sn_reg, sizeof(ex->xgmac_sn_reg), "%s", eq);
 		else if (!strcmp(line, "last_ploam_id"))
 			snprintf(ex->last_ploam_id, sizeof(ex->last_ploam_id), "%s", eq);
-		else if (!strcmp(line, "serdes_sequence"))
+		else if (!strcmp(line, "serdes_sequence") || !strcmp(line, "serdes_seq"))
 			snprintf(ex->serdes_sequence, sizeof(ex->serdes_sequence), "%s", eq);
 		else if (!strcmp(line, "init_stage"))
 			snprintf(ex->init_stage, sizeof(ex->init_stage), "%s", eq);
@@ -247,9 +247,57 @@ static bool pon_driver_is_active(bool have_drv,
 	       (!init_stage || strcmp(init_stage, "disabled") != 0);
 }
 
+#ifndef ZTE_PON_DEBUGFS_STATUS
+#define ZTE_PON_DEBUGFS_STATUS "/sys/kernel/debug/nnp/pon_status"
+#endif
+
+/* Read auxiliary BoB telemetry only when the driver publishes it.
+ * A readable NNP status file may have neither of these optional keys.
+ */
+struct pon_aux_bob {
+	bool dual_bob;      /* board DT has the aux GPON BoB */
+	bool readable;      /* debugfs status could be read */
+	int tx_synced;      /* -1 = not reported, 0/1 = aux_txp_synced */
+	char reg_6e[8];     /* raw "0x.." or "" */
+};
+
+static void load_aux_bob(struct pon_aux_bob *ab)
+{
+	const char *path = getenv("ZTE_PON_DEBUGFS_STATUS");
+	char line[160];
+	FILE *fp;
+
+	memset(ab, 0, sizeof(*ab));
+	ab->tx_synced = -1;
+	ab->dual_bob = zte_has_dual_bob_optics();
+	if (!ab->dual_bob)
+		return;
+	fp = fopen(path && *path ? path : ZTE_PON_DEBUGFS_STATUS, "r");
+	if (!fp)
+		return;
+	ab->readable = true;
+	while (fgets(line, sizeof(line), fp)) {
+		char *eq = strchr(line, '=');
+		size_t vlen;
+
+		if (!eq)
+			continue;
+		*eq++ = '\0';
+		vlen = strlen(eq);
+		while (vlen > 0 && (eq[vlen - 1] == '\n' || eq[vlen - 1] == '\r'))
+			eq[--vlen] = '\0';
+		if (!strcmp(line, "aux_txp_synced") && (!strcmp(eq, "0") || !strcmp(eq, "1")))
+			ab->tx_synced = eq[0] - '0';
+		else if (!strcmp(line, "aux_bob_0x6e"))
+			snprintf(ab->reg_6e, sizeof(ab->reg_6e), "%s", eq);
+	}
+	fclose(fp);
+}
+
 static void append_diag_json(struct zte_strbuf *sb,
 			     const struct zte_uci_cfg *ucfg,
-			     const struct zte_pon_info *info, bool have_drv)
+			     const struct zte_pon_info *info, bool have_drv,
+			     const struct pon_aux_bob *ab)
 {
 	/* PON optical master switch, same rule as zte-pond.init */
 	sb_appendf(sb, ",\"master_switch\":{\"enabled\":%s,\"set\":%s,\"raw\":",
@@ -272,6 +320,16 @@ static void append_diag_json(struct zte_strbuf *sb,
 	sb_put_json_str(sb, ucfg->sn_omci);
 	sb_puts(sb, ",\"driver\":");
 	sb_put_json_str(sb, have_drv ? info->sn : "");
+	sb_puts(sb, "}");
+
+	sb_appendf(sb, ",\"aux_bob\":{\"dual_bob\":%s,\"readable\":%s,\"tx_synced\":%s,\"reg_0x6e\":",
+		   ab->dual_bob ? "true" : "false",
+		   ab->readable ? "true" : "false",
+		   ab->tx_synced < 0 ? "null" : (ab->tx_synced ? "true" : "false"));
+	if (ab->reg_6e[0])
+		sb_put_json_str(sb, ab->reg_6e);
+	else
+		sb_puts(sb, "null");
 	sb_puts(sb, "}");
 }
 
@@ -831,12 +889,12 @@ static void print_l2br_human(const struct zte_pon_l2br_status *l2,
 	unsigned int k;
 
 	if (header)
-		printf("=== ZWRT ZX279133 zfp-l2b Optical L2 Bridge Offload ===\n");
-	printf("L2 Bridge Offload  : ppu_armed=%u active_bridges=%u fdb_hw=%u/%u wan_port=%u pon_pkts(rx=%u,tx=%u)\n",
+		printf("=== ZWRT NNP Optical L2 Bridge Status ===\n");
+	printf("L2 Bridge Status   : fw_loaded=%u active_bridges=%u fdb_hw=%u/%u wan_port=%u pon_pkts(rx=%u,tx=%u)\n",
 	       (unsigned int)l2->ppu_armed,
 	       (unsigned int)l2->active_count,
 	       (unsigned int)l2->fdb_hw_programmed,
-		(unsigned int)l2->fdb_cache_used,
+	       (unsigned int)l2->fdb_cache_used,
 	       (unsigned int)l2->active_wan_port,
 	       (unsigned int)l2->pon_sta_rx_pkts,
 	       (unsigned int)l2->pon_sta_tx_pkts);
@@ -853,21 +911,21 @@ static void print_l2br_human(const struct zte_pon_l2br_status *l2,
 					      s->lan_vid, s->vlan_filtered != 0U,
 					      lan_str, sizeof(lan_str));
 		}
-		printf("  L2B Slot[%u]      : %s (%s%s%s <-> %s) uni=%u wire=%u(%s,pcp=%u) gem=%u tcont=%u usch=%u fdb=%u/%u",
+		printf("  L2B Slot[%u]      : %s (%s%s%s <-> %s) fdb=%u/%u",
 		       k, s->br_name[0] ? s->br_name : "-",
 		       s->pon_ifname[0] ? s->pon_ifname : "-",
 		       s->mcast_ifname[0] ? "+" : "",
 		       s->mcast_ifname[0] ? s->mcast_ifname : "",
 		       lan_str,
-		       (unsigned int)s->uni_vid,
-		       (unsigned int)s->wire_vid,
-		       l2br_vlan_act_str(s->vlan_act),
-		       (unsigned int)s->pon_pcp,
-		       (unsigned int)s->gem_id,
-		       (unsigned int)s->tcont_idx,
-		       (unsigned int)s->usch_qid,
 		       (unsigned int)s->fdb_hw_active,
 		       (unsigned int)s->fdb_learned);
+		/* NNP may provide aggregate FDB data without a GEM binding. */
+		if (s->wire_vid || s->gem_id || s->uni_vid)
+			printf(" uni=%u wire=%u(%s,pcp=%u) gem=%u tcont=%u usch=%u",
+			       (unsigned int)s->uni_vid, (unsigned int)s->wire_vid,
+			       l2br_vlan_act_str(s->vlan_act), (unsigned int)s->pon_pcp,
+			       (unsigned int)s->gem_id, (unsigned int)s->tcont_idx,
+			       (unsigned int)s->usch_qid);
 		if (s->tx_mon_slot >= 0 || s->rx_mon_slot >= 0) {
 			printf(" hw_gem(tx=%u/%uB,rx=%u/%uB)",
 			       (unsigned int)s->ugem_cnt[1],
@@ -964,6 +1022,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
 	struct pon_netdev_stat pon_nd, vlans[16];
+	struct pon_aux_bob aux;
 	struct zte_strbuf sb, pond_sb, dp_sb;
 	bool have_drv = false, have_l2br = false, have_epon = false, have_pond, have_dp;
 	char onu_id_buf[32], tag_hex[20];
@@ -989,6 +1048,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	}
 
 	load_sysfs_extra(ucfg.netdev, &ex);
+	load_aux_bob(&aux);
 	const char *init_stage = resolve_init_stage(have_drv, &info, &ex);
 	bool pon_active = pon_driver_is_active(have_drv, &info, init_stage);
 	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
@@ -1244,7 +1304,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 		   (unsigned int)info.omci_tx_mode,
 		   (unsigned int)info.omci_ik_mode);
 
-	append_diag_json(&sb, &ucfg, &info, have_drv);
+	append_diag_json(&sb, &ucfg, &info, have_drv, &aux);
 
 	sb_puts(&sb, ",\"pond\":");
 	sb_puts(&sb, have_pond ? pond_sb.buf : "null");
@@ -1276,6 +1336,7 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
 	struct pon_netdev_stat pon_nd, vlans[16];
+	struct pon_aux_bob aux;
 	struct zte_strbuf pond_sb, dp_sb;
 	bool have_l2br, have_epon = false;
 	size_t nvlan, i;
@@ -1300,6 +1361,7 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	close(fd);
 
 	load_sysfs_extra(ucfg.netdev, &ex);
+	load_aux_bob(&aux);
 	const char *init_stage = resolve_init_stage(true, &info, &ex);
 	bool pon_active = pon_driver_is_active(true, &info, init_stage);
 	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
@@ -1411,6 +1473,11 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		       ucfg.sn_rejected_from, ucfg.sn_rejected,
 		       ucfg.sn_source, ucfg.sn_omci,
 		       info.sn[0] ? info.sn : "");
+	if (aux.dual_bob)
+		printf("Aux GPON BoB       : tx_synced=%s reg_0x6e=%s%s\n",
+		       aux.tx_synced < 0 ? "n/a" : (aux.tx_synced ? "1" : "0"),
+		       aux.reg_6e[0] ? aux.reg_6e : "n/a",
+		       aux.readable ? "" : " (debugfs status not readable)");
 	printf("IRQ / Recoveries   : irq=%llu fifo_recov=%u o5_recov=%u deact=%u dis_sn=%u\n",
 	       (unsigned long long)ex.irq_cnt,
 	       (unsigned int)info.omci_fifo_recoveries,
@@ -2315,6 +2382,23 @@ static int parse_lan_index(const char *ifname)
 	return (int)val;
 }
 
+static bool is_lan_mac_target(const char *ifname)
+{
+	static const char * const lan_drvs[] = {
+		"zx279133-eth", "zx279133-ge", "zx279133-sg351-ge"
+	};
+	static const char * const nnp_drv[] = { "nnp" };
+
+	if (netdev_driver_is(ifname, lan_drvs, sizeof(lan_drvs) / sizeof(lan_drvs[0])))
+		return true;
+	/* NNP owns the companion ports and additional non-LAN devices.
+	 * Do not assign a LAN MAC to its conduit or to a diagnostic tap. */
+	if (parse_lan_index(ifname) < 1 &&
+	    strcmp(ifname, "mini-olt") && strcmp(ifname, "fttr0"))
+		return false;
+	return netdev_driver_is(ifname, nnp_drv, 1);
+}
+
 static int set_iface_mac(int sock, const char *ifname, const uint8_t mac[6],
 			 bool *changed)
 {
@@ -2414,9 +2498,6 @@ static bool mac_in_list(const uint8_t cand[6], const uint8_t list[][6],
 
 static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 {
-	static const char * const lan_drvs[] = {
-		"zx279133-eth", "zx279133-ge", "zx279133-sg351-ge"
-	};
 	struct zte_factory_info fac;
 	struct zte_uci_cfg ucfg;
 	uint8_t base[6] = { 0 }, mac[6];
@@ -2535,8 +2616,7 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 				if (pon_name[0] &&
 				    strcmp(ent->d_name, pon_name) == 0)
 					continue;
-				if (!netdev_driver_is(ent->d_name, lan_drvs,
-						      sizeof(lan_drvs) / sizeof(lan_drvs[0])))
+				if (!is_lan_mac_target(ent->d_name))
 					continue;
 				if (strcmp(ent->d_name, "mini-olt") == 0) {
 					has_miniolt = true;
@@ -3275,7 +3355,7 @@ static void print_usage(void)
 		"  calibrate | recalibrate  Program GN28L96/GN28L97 BOSA LUTs\n"
 		"  calibrate-bin [--force] <blob> [bus]  Program 1028B/1024B binary BOSA image\n"
 		"  datapath | gemport       Show active OMCI T-CONT/GEM/VLAN flows\n"
-		"  l2br [--json|-j]         Show zfp-l2b pure-L2 optical bridge offload status\n"
+		"  l2br [--json|-j]         Show NNP optical L2 bridge and FDB status\n"
 		"  peers [--json|-j]        List the ONUs seen on this PON port (deduplicated)\n"
 		"  peers clear              Forget the ONUs recorded so far\n"
 		"  sn|mac|loid|loid-password|regid [val]  Get or set credential\n"

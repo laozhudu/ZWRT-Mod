@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Host tests of zte-pon-tools: sh tests/run_tests.sh [CC]
+# On Linux, test_epon_reset includes the daemon and needs libubus and libubox.
 set -eu
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -51,6 +52,15 @@ if [ -r "$npu_uapi_hdr" ]; then
 			break
 		fi
 	done
+	if [ ! -s "$tmp/include/linux/zte_flow_audit.h" ]; then
+		# A fresh tree does not have any kernel headers staged yet.
+		awk '/^--- / { on = 0 }
+			on && /^\+/ { print substr($0, 2) }
+			/^\+\+\+ b\/include\/uapi\/linux\/zte_flow_audit\.h/ { on = 1 }' \
+			"$here"/../../../../target/linux/zte/patches-*/317-netfilter-flowtable-sqm-learn.patch \
+			> "$tmp/include/linux/zte_flow_audit.h"
+		test -s "$tmp/include/linux/zte_flow_audit.h"
+	fi
 fi
 
 host_os="$(uname -s)"
@@ -82,6 +92,11 @@ fi
 
 if [ "$host_os" = "Linux" ]; then
 	"$CC" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+		-I"$tmp/include" -I"$src" -o "$tmp/test_ponctl_nnp" \
+		"$here/test_ponctl_nnp.c" "$src/uci_cfg.c" "$src/pon_peers.c" -lm
+	"$tmp/test_ponctl_nnp" "$tmp/pon_status"
+
+	"$CC" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
 		-I"$tmp/include" -I"$src" -o "$tmp/test_olt_reboot" \
 		"$here/test_olt_reboot.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
 		"$src/omci_flow.c" -lm
@@ -100,7 +115,7 @@ if [ "$host_os" = "Linux" ]; then
 		-I"$tmp/include" -I"$src" -o "$tmp/test_epon_reset" \
 		"$here/test_epon_reset.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
 		"$src/omci_flow.c" "$src/epon_oam.c" "$src/pon_peers.c" \
-		"$src/fttr_event.c" -lm
+		"$src/fttr_event.c" -lubus -lubox -lm
 	"$tmp/test_epon_reset"
 else
 	repo_root="$(cd "$here/../../../.." && pwd)"
@@ -120,14 +135,22 @@ else
 			-I"$tmp/include" -I"$src" -o "$tmp/test_mgmt_vlan.aarch64" \
 			"$here/test_mgmt_vlan.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
 			"$src/omci_flow.c" -lm
+		for target_usr in "$repo_root"/staging_dir/target-aarch64*_musl/usr; do
+			[ -f "$target_usr/include/libubus.h" ] && break
+		done
+		if [ ! -f "$target_usr/include/libubus.h" ]; then
+			echo "FAIL: stage libubus and libubox for the aarch64 host-test build" >&2
+			exit 1
+		fi
 		STAGING_DIR="$repo_root/staging_dir" "$cross_cc" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
 			-Wl,--wrap=ioctl \
 			-DZTE_PON_FTTR_STATE_PATH="\"$tmp/zte-pon-fttr.state\"" \
 			-DZTE_HOTPLUG_DIR="\"$tmp/hotplug.d\"" \
-			-I"$tmp/include" -I"$src" -o "$tmp/test_epon_reset.aarch64" \
+			-I"$tmp/include" -I"$src" -I"$target_usr/include" -L"$target_usr/lib" \
+			-o "$tmp/test_epon_reset.aarch64" \
 			"$here/test_epon_reset.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
 			"$src/omci_flow.c" "$src/epon_oam.c" "$src/pon_peers.c" \
-			"$src/fttr_event.c" -lm
+			"$src/fttr_event.c" -lubus -lubox -lm
 		echo "PASS: cross-compile Linux-only tests (test_olt_reboot, test_mgmt_vlan, test_epon_reset)"
 	else
 		echo "SKIP: Linux-only tests (adjtimex / -Wl,--wrap=ioctl) on $host_os"
@@ -160,6 +183,54 @@ assert_eq() {
 		exit 1
 	fi
 }
+
+# Exercise the NNP boot gate and both writers against temporary module files.
+# Other NNP options survive mode changes, and dual-BoB waits for calibration.
+(
+	mkdir -p "$tmp/modules.d"
+	mod="$tmp/modules.d/30-nnp"
+	base="nnp defer_fw=1 hw_flow_offload=0"
+	printf '%s initial_mode=6 disable_tx=0\n' "$base" > "$mod"
+	printf 'legacy\n' > "$tmp/modules.d/32-zte-npu-pon"
+	sed -e 's|/etc/modules.d/|$tmp/modules.d/|g' -e 's|/dev/kmsg|$tmp/kmsg|g' \
+		"$here/../files/85_zte_pon_optical_gate" > "$tmp/gate.sh"
+	boot_hook_add() { :; }
+	. "$tmp/gate.sh"
+	zte_pon_optical_is_on() { return 1; }
+	zte_pon_optical_preinit
+	assert_eq "$(cat "$mod")" "$base initial_mode=6 disable_tx=1" "NNP dark boot"
+	zte_pon_optical_is_on() { return 0; }
+	zte_pon_optical_preinit
+	assert_eq "$(cat "$mod")" "$base initial_mode=6 disable_tx=0" "NNP enabled boot"
+	. "$init_script"
+	configured_pon_mode() { printf 'gpon'; }
+	clamp_supported_pon_mode() { printf '%s' "$1"; }
+	driver_pon_mode_ready() { [ "$1" = 6 ]; }
+	has_dual_bob_optics() { [ "$dual" = 1 ]; }
+	for writer in "$init_script" "$mgr_script"; do
+		sed -n '/^sync_npu_pon_initial_mode() {/,/^}/p' "$writer" |
+			sed 's|/etc/modules.d/|$tmp/modules.d/|g' > "$tmp/sync.sh"
+		. "$tmp/sync.sh"
+		write_mode() {
+			if [ "$writer" = "$init_script" ]; then
+				sync_npu_pon_initial_mode "$1"
+			else
+				sync_npu_pon_initial_mode gpon 0 "$1"
+			fi
+		}
+		dual=0
+		write_mode 0
+		assert_eq "$(cat "$mod")" "$base initial_mode=6 disable_tx=1" "NNP retain mode while off"
+		dual=1
+		write_mode 1
+		assert_eq "$(cat "$mod")" "$base disable_tx=0" "NNP dual-BoB safe probe"
+		dual=0
+		write_mode 1
+		assert_eq "$(cat "$mod")" "$base initial_mode=6 disable_tx=0" "NNP verified GPON mode"
+	done
+	assert_eq "$(cat "$tmp/modules.d/32-zte-npu-pon")" legacy "NNP preferred"
+	echo "PASS: NNP preinit, daemon and LuCI boot mode policy"
+)
 
 # 1) zte-pond.init capability detection & sanitize_pon_uci_mode checks
 (
@@ -215,6 +286,35 @@ assert_eq() {
 		assert_eq "$(clamp_supported_pon_mode xgspon)" "xgpon" "init $asym_chip clamp xgspon"
 		assert_eq "$(clamp_supported_pon_mode 10gepon_sym)" "10gepon_asym" "init $asym_chip clamp 10gepon_sym"
 	done
+)
+
+# A disabled setting must not generate a warning if a calibration is recorded.
+(
+	# shellcheck source=/dev/null
+	. "$init_script"
+	CALIB_STATE="$tmp/disabled.state"
+	uci() {
+		[ "$*" = "-q get pon.main.auto_calibrate" ] && [ "$setting" != missing ] || return 1
+		printf '%s\n' "$setting"
+	}
+	warnings=0
+	logger() {
+		[ "$1 $2 $3 $4" = "-t zte-pond -p daemon.warn" ] || exit 1
+		warnings=$((warnings + 1))
+	}
+	for setting in missing 1 '' invalid; do
+		warn_bosa_calibration_disabled
+	done
+	setting=0
+	for status in applied already_calibrated; do
+		printf 'calib_status=%s\n' "$status" > "$CALIB_STATE"
+		warn_bosa_calibration_disabled
+	done
+	assert_eq "$warnings" 0 "init auto-calibration enabled, unknown or already recorded"
+	rm "$CALIB_STATE"
+	warn_bosa_calibration_disabled
+	warn_bosa_calibration_disabled
+	assert_eq "$warnings" 1 "init disabled auto-calibration without state warns once"
 )
 
 # 2) zte-pon-mgr capabilities JSON & helper checks

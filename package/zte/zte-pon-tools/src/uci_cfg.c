@@ -791,6 +791,8 @@ const char *zte_omci_me_name(uint16_t class_id)
 	case 310: return "MulticastSubscriberConfigInfo";
 	case 329: return "VirtualEthernetInterfacePoint";
 	case 332: return "EnhancedSecurityControl";
+	case 350: return "HuaweiOntImageMode";
+	case 373: return "HuaweiExtendedOnt2Ability";
 	case 65529: return "CTC_ExtONUAuth";
 	case 65530: return "CTC_LOIDAuth";
 	default: return "ME";
@@ -2396,6 +2398,40 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 			parse_enh_psk_opt(cfg, val);
 	} else if ((!strcmp(key, "enh_sec_psk") || !strcmp(key, "enh_custom_psk")) && *val) {
 		parse_enh_psk_opt(cfg, val);
+	} else if ((!strcmp(key, "huawei_ont_image_mode") ||
+		    !strcmp(key, "huawei_me350_attr7")) && *val) {
+		if (!strncasecmp(val, "hex:", 4)) {
+			const char *h = val + 4;
+			size_t hlen = strlen(h);
+
+			if (hlen >= 2U && hlen <= 50U && (hlen & 1U) == 0U &&
+			    zte_hex_to_bytes(h, cfg->huawei_me350_attr7_raw, hlen / 2U))
+				cfg->huawei_me350_attr7_raw_len = (uint8_t)(hlen / 2U);
+		} else {
+			unsigned long v = strtoul(val, NULL, 0);
+
+			if (v <= 0xffUL) {
+				cfg->huawei_ont_image_mode = (uint8_t)v;
+				cfg->huawei_me350_attr7_raw_len = 0U;
+			}
+		}
+	} else if ((!strcmp(key, "huawei_ext_ont2_ability") ||
+		    !strcmp(key, "huawei_me373_attr14")) && *val) {
+		if (!strncasecmp(val, "hex:", 4)) {
+			const char *h = val + 4;
+			size_t hlen = strlen(h);
+
+			if (hlen >= 2U && hlen <= 50U && (hlen & 1U) == 0U &&
+			    zte_hex_to_bytes(h, cfg->huawei_me373_attr14_raw, hlen / 2U))
+				cfg->huawei_me373_attr14_raw_len = (uint8_t)(hlen / 2U);
+		} else {
+			unsigned long v = strtoul(val, NULL, 0);
+
+			if (v <= 0xffffUL) {
+				cfg->huawei_ext_ont2_ability = (uint16_t)v;
+				cfg->huawei_me373_attr14_raw_len = 0U;
+			}
+		}
 	} else if ((!strcmp(key, "oam_operator") || !strcmp(key, "operator") ||
 		    !strcmp(key, "profile") || !strcmp(key, "oam_profile")) && *val) {
 		snprintf(cfg->oam_profile, sizeof(cfg->oam_profile), "%s", val);
@@ -2770,6 +2806,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	out->enh_sec_enable = true;
 	out->enh_row_mode = ZTE_ENH_ROW_AUTO;
 	out->enh_psk_src = ZTE_PSK_SN_SN;
+	out->huawei_ont_image_mode = 1U;
 	out->ctc_oui[0] = 0x11;
 	out->ctc_oui[1] = 0x11;
 	out->ctc_oui[2] = 0x11;
@@ -2896,6 +2933,11 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 				 sn_from_uci ? "uci" : "factory");
 		}
 		if (!sn_parsed) {
+			/*
+			 * Boards without OEM parameter tags still need a stable,
+			 * unique GPON SN for FTTR auto-admission. Derive the 4-byte
+			 * suffix from the board MAC instead of leaving 00000000.
+			 */
 			uint8_t mac_fb[6] = { 0 };
 			bool have_mac = false;
 

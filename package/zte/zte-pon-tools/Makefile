@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-pon-tools
 PKG_VERSION:=3.0
-PKG_RELEASE:=33
+PKG_RELEASE:=62
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
@@ -37,12 +37,13 @@ define Build/Compile
 		CC="$(TARGET_CC)" \
 		LD_CC="$(TARGET_CC)" \
 		CFLAGS="$(TARGET_CFLAGS)" \
-		CPPFLAGS="$(TARGET_CPPFLAGS)" \
+		CPPFLAGS="$(TARGET_CPPFLAGS) $(if $(SOURCE_DATE_EPOCH),-DZTE_PON_BUILD_EPOCH=$(SOURCE_DATE_EPOCH)LL)" \
 		LDFLAGS="$(TARGET_LDFLAGS)"
 endef
 
 define Package/zte-pon-tools/install
-	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/hotplug.d/iface $(1)/etc/init.d \
+	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/hotplug.d/iface \
+		$(1)/etc/hotplug.d/zte-pon $(1)/etc/init.d \
 		$(1)/etc/uci-defaults $(1)/etc/zte-pon/bob $(1)/lib/preinit \
 		$(1)/lib/upgrade/keep.d $(1)/usr/bin $(1)/usr/libexec $(1)/usr/sbin
 	$(INSTALL_CONF) ./files/pon.config $(1)/etc/config/pon
@@ -51,7 +52,9 @@ define Package/zte-pon-tools/install
 	$(INSTALL_BIN) ./files/zte-pon-mac.init $(1)/etc/init.d/zte-pon-mac
 	$(INSTALL_BIN) ./files/zte-pond.init $(1)/etc/init.d/zte-pond
 	$(INSTALL_BIN) ./files/12-zte-pon-mac $(1)/etc/uci-defaults/12_zte-pon-mac
+	$(INSTALL_BIN) ./files/98_zte-pon-mgmt-vlan $(1)/etc/uci-defaults/98_zte-pon-mgmt-vlan
 	$(INSTALL_BIN) ./files/13-zte-pon-mode-default $(1)/etc/uci-defaults/13_zte-pon-mode-default
+	$(INSTALL_BIN) ./files/14-zte-pon-fttr-slave $(1)/etc/uci-defaults/14_zte-pon-fttr-slave
 	$(INSTALL_BIN) ./files/99-zte-onu-network $(1)/etc/uci-defaults/99-zte-onu-network
 	$(INSTALL_DATA) ./files/85_zte_pon_optical_gate $(1)/lib/preinit/85_zte_pon_optical_gate
 	$(INSTALL_DATA) ./files/99_09_zte_onu_diag $(1)/lib/preinit/99_09_zte_onu_diag
