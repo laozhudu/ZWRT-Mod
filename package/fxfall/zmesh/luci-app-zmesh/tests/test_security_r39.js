@@ -57,6 +57,18 @@ function splitArgs(s) {
 	return args;
 }
 
+/* Both branches are arrays. jsmin removes the spaces around the ternary. */
+function profileBadgeChildren(value) {
+	return /^profBadges\.length\s*\?\s*profBadges\s*:\s*\[\s*api\.pill\('muted',\s*_\('None'\)\)\s*\]$/.test(value);
+}
+
+test('only accept the profile badge array fallback, with or without jsmin', () => {
+	assert(profileBadgeChildren("profBadges.length ? profBadges : [ api.pill('muted', _('None')) ]"));
+	assert(profileBadgeChildren("profBadges.length?profBadges:[api.pill('muted',_('None'))]"));
+	assert(!profileBadgeChildren('profBadges.length ? profBadges : name'));
+	assert(!profileBadgeChildren("profBadges.length?name:[api.pill('muted',_('None'))]"));
+});
+
 test('production JS has no dynamic bare-string E() children (innerHTML sink)', () => {
 	const files = [];
 	(function walk(d) {
@@ -81,7 +93,7 @@ test('production JS has no dynamic bare-string E() children (innerHTML sink)', (
 			if (clean.test(third) || literal.test(third) || arrayVar.test(third)) continue;
 			/* Ternaries returning a DOM node or an empty string are safe
 			 * (dom.append(elem) uses appendChild, '' sets innerHTML=''). */
-			if (/E\(/.test(third) || /badge\(/.test(third) || /\.concat\(/.test(third) || /^profBadges\.length \?/.test(third)) continue;
+			if (/E\(/.test(third) || /badge\(/.test(third) || /\.concat\(/.test(third) || profileBadgeChildren(third)) continue;
 			offenders.push(path.basename(f) + ':' + (src.slice(0, m.index).split('\n').length) + ' ' + third.slice(0, 70));
 		}
 	}
