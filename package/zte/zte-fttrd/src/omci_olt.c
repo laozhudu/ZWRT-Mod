@@ -728,12 +728,18 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 		return;
 	}
 
-	/* Same transaction ID when sent again, so a slow ONU cannot answer twice */
+	/* Keep the same transaction ID and retry clock even on local errors.
+	 * A failed resend does not invalidate a delayed reply to an earlier send.
+	 */
 	if (!resend) {
 		onu->prov_tid = omci_next_tid(ctx);
 		onu->prov_resends = 0U;
+		onu->prov_sent = 0U;
+	} else {
+		onu->prov_resends++;
 	}
-	(void)omci_send_tid(ctx, onu->omci_gem, onu->prov_tid, r.type, r.me_class, r.me_inst, r.c);
+	if (!omci_send_tid(ctx, onu->omci_gem, onu->prov_tid, r.type, r.me_class, r.me_inst, r.c))
+		onu->prov_sent++;
 	onu->prov_sent_ms = fttr_mono_ms();
 	onu->provision_mono = fttr_mono_sec();
 }
@@ -1001,6 +1007,11 @@ static void omci_zwrt_probe_done(struct fttr_onu *onu, const uint8_t *c)
 	unsigned int off = 7U;
 
 	onu->omci_zwrt_done = true;
+	/* No probe left the controller. Preserve any earlier identification. */
+	if (!c && !onu->prov_sent) {
+		onu->omci_mgmt_state = omci_mgmt_state_settled(onu);
+		return;
+	}
 	if (c && c[0] == 0U && (mask & 0x8000U) && !memcmp(&c[3], "ZWRT", 4)) {
 		onu->omci_is_zwrt = true;
 		if (mask & 0x4000U) {
@@ -1064,10 +1075,15 @@ static void omci_auth_finish(struct fttr_ctx *ctx, struct fttr_onu *onu,
 {
 	onu->prov_phase = OMCI_PROV_IDLE;
 	onu->auth_status = status;
-	if (ok || !onu->auth_lost)
+	/* A local send failure alone says nothing about the timeout streak.
+	 * A real timeout earlier in this check still counts if the check fails.
+	 */
+	if (!ok && onu->auth_lost) {
+		if (onu->omci_timeouts < 255U)
+			onu->omci_timeouts++;
+	} else if (onu->prov_sent) {
 		onu->omci_timeouts = 0U;
-	else if (onu->omci_timeouts < 255U)
-		onu->omci_timeouts++;
+	}
 	if (ok) {
 		onu->auth_state = FTTR_AUTH_OK;
 		onu->auth_backoff = ctx->cfg.loid_retry_sec;
@@ -1213,12 +1229,14 @@ static void omci_auth_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	}
 }
 
-/* The request of the current phase went unanswered three times */
+/* The current phase exhausted its send attempts. */
 static void omci_auth_timeout(struct fttr_ctx *ctx, struct fttr_onu *onu)
 {
-	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no answer to LOID authentication (phase %u)\n",
-		onu->onu_id, onu->sn, onu->prov_phase);
-	onu->auth_lost = true;
+	if (onu->prov_sent) {
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s no answer to LOID authentication (phase %u)\n",
+			onu->onu_id, onu->sn, onu->prov_phase);
+		onu->auth_lost = true;
+	}
 	switch (onu->prov_phase) {
 	case OMCI_PROV_AUTH_LOID:
 		omci_auth_next_me(ctx, onu);
@@ -1303,12 +1321,12 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 {
 	struct omci_req r;
 
-	if (onu->prov_phase == OMCI_PROV_IDLE || ntohs(f->tc_id_be) != onu->prov_tid ||
+	if (onu->prov_phase == OMCI_PROV_IDLE || !onu->prov_sent || ntohs(f->tc_id_be) != onu->prov_tid ||
 	    !omci_prov_req(onu, &r) || ((f->msg_type ^ r.type) & 0x1fU) != 0U ||
 	    ntohs(f->me_class_be) != r.me_class || ntohs(f->me_inst_be) != r.me_inst)
 		return;
 
-	fttr_omci_answered(onu, onu->prov_resends);
+	fttr_omci_answered(onu, onu->prov_sent - 1U);
 	if (onu->prov_phase >= OMCI_PROV_OLTG) {
 		omci_auth_reply(ctx, onu, f->content, f->msg_type == (0x20U | (r.type & 0x1fU)));
 		return;
@@ -1614,13 +1632,13 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 			continue;
 		}
 		if (o->prov_resends < OMCI_RESENDS) {
-			uint8_t sent = o->prov_resends;
-
 			omci_prov_send(ctx, o, true);
-			o->prov_resends = (uint8_t)(sent + 1U);
 			pending = true;
 			continue;
 		}
+		if (!o->prov_sent)
+			fprintf(stderr, "zte-fttrd: onu=%u all %u OMCI send attempts failed locally (phase %u step %u)\n",
+				o->onu_id, 1U + o->prov_resends, o->prov_phase, o->prov_step);
 		if (o->prov_phase >= OMCI_PROV_OLTG) {
 			omci_auth_timeout(ctx, o);
 			pending |= o->prov_phase != OMCI_PROV_IDLE;
@@ -1642,22 +1660,18 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 		 */
 		if (o->prov_phase == OMCI_PROV_CONFIG && omci_prov_req(o, &r) &&
 		    (r.mgmt || r.mcgem || r.opt)) {
-			if (r.opt) {
-				fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
-					o->onu_id, r.me_class, r.me_inst);
-			} else if (r.mcgem) {
-				fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
-					o->onu_id, r.me_class, r.me_inst);
-				omci_mcgem_set(ctx, o, FTTR_MCGEM_MISSING);
-			} else if (r.type == OMCI_ACT_GET) {
+			if (r.mgmt && r.type == OMCI_ACT_GET) {
 				/* Marker probe: a slave without the ME may stay silent */
 				omci_zwrt_probe_done(o, NULL);
 			} else {
-				fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
-					o->onu_id, r.me_class, r.me_inst);
-				if (r.type == OMCI_ACT_CREATE)
+				if (o->prov_sent)
+					fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
+						o->onu_id, r.me_class, r.me_inst);
+				if (r.mcgem)
+					omci_mcgem_set(ctx, o, FTTR_MCGEM_MISSING);
+				else if (r.mgmt && r.type == OMCI_ACT_CREATE)
 					o->omci_mgmt_ok = false;
-				else
+				else if (r.mgmt)
 					o->omci_mgmt_state = FTTR_MGMT_FAILED;
 			}
 			o->prov_step++;
@@ -1665,13 +1679,14 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 			pending |= o->prov_phase != OMCI_PROV_IDLE;
 			continue;
 		}
-		fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI timeout in phase %u step %u\n",
-			o->onu_id, o->sn, o->prov_phase, o->prov_step);
+		if (o->prov_sent)
+			fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI timeout in phase %u step %u\n",
+				o->onu_id, o->sn, o->prov_phase, o->prov_step);
 		/* The run ends here, so its probe will not come */
 		if (o->omci_mgmt_vid && o->omci_mgmt_state == FTTR_MGMT_PROBING)
 			o->omci_mgmt_state = omci_mgmt_state_settled(o);
 		o->prov_phase = OMCI_PROV_IDLE;
-		if (o->omci_timeouts < 255U)
+		if (o->prov_sent && o->omci_timeouts < 255U)
 			o->omci_timeouts++;
 	}
 	return pending;
@@ -2090,6 +2105,11 @@ void omci_olt_mgmt_changed(struct fttr_ctx *ctx)
 		/* Its MIB upload showed no IP host: nothing to add or take away */
 		if (!o->omci_has_iphost && (o->prov_phase == OMCI_PROV_IDLE ||
 					    o->prov_phase == OMCI_PROV_CONFIG))
+			continue;
+		/* A locally failed probe leaves the type unknown. Do not reset
+		 * a possible stock slave just to find out.
+		 */
+		if (o->omci_zwrt_done && !o->omci_zwrt_known)
 			continue;
 		/* Same for a stock slave and a ZWRT slave that wants no
 		 * management host, as its last probe answer said

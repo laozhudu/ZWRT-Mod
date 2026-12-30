@@ -123,6 +123,7 @@ static uint32_t frames_us, sop, bip, rnd, laser_restarts;
 static struct zx201_omci_frame rxq[64];
 static unsigned int rxn;
 static uint16_t fail_send_me;
+static struct zx201_omci_frame failed_send;
 
 /* What went down the fibre: every PLOAMd and OMCI message, as a running hash,
  * the PLOAMd messages and the OMCI of provisioning runs without transaction
@@ -601,8 +602,8 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags)
 	(void)flags;
 	assert(n == sizeof(f));
 	memcpy(&f, buf, n);
-	if (fail_send_me) {
-		assert(f.msg_type == OMCI_ACT_GET && ntohs(f.me_class_be) == fail_send_me);
+	if (fail_send_me && ntohs(f.me_class_be) == fail_send_me) {
+		failed_send = f;
 		fail_send_me = 0;
 		errno = ENOBUFS;
 		return -1;
@@ -978,6 +979,200 @@ static void test_auth_timeouts(void)
 	run(1200, false);
 	assert(o->auth_state == FTTR_AUTH_REJECTED && o->omci_timeouts >= FTTR_REREG_TIMEOUTS);
 	assert(!o->omci_loss && sl[1].regs == 1U);
+}
+
+/* Start a new exchange on the existing OMCC. Both the MIB reset and
+ * the first OLT-G Set of the LOID check have the slow timer.
+ */
+static void prov_start(bool auth, bool fail)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+
+	start(auth ? FTTR_LOID_ONLY : FTTR_LOID_LEGACY, 0);
+	omci_olt_handle_rx(&ctx);
+	o->state = ONU_STATE_O5_OPERATION;
+	fttr_onu_auth_reset(&ctx, o);
+	assert(!o->auth_lost && !o->prov_resends && !o->prov_sent);
+	if (fail)
+		fail_send_me = auth ? 131U : 2U;
+	if (auth)
+		omci_olt_auth_start(&ctx, o);
+	else
+		assert(!omci_olt_provision_onu(&ctx, o));
+	assert(!fail_send_me && rxn == !fail && !o->prov_resends && o->prov_sent == !fail);
+	assert(o->prov_phase == (auth ? OMCI_PROV_OLTG : OMCI_PROV_RESET));
+}
+
+static void prov_wait(unsigned int ms)
+{
+	const int64_t last = ctx.onus[0].prov_sent_ms;
+
+	sim_usleep((ms - 1U) * 1000U);
+	assert(omci_olt_provision_tick(&ctx) && ctx.onus[0].prov_sent_ms == last);
+	sim_usleep(1000U);
+	(void)omci_olt_provision_tick(&ctx);
+}
+
+/* Even a matching success cannot acknowledge a request never sent. */
+static void unsent_reply(void)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+	const uint8_t phase = o->prov_phase;
+	const uint16_t tid = o->prov_tid;
+	struct zx201_omci_frame f = failed_send;
+
+	assert(!rxn && ntohs(f.tc_id_be) == tid);
+	f.msg_type = 0x20U | (f.msg_type & 0x1fU);
+	memset(f.content, 0, sizeof(f.content));
+	rxq[rxn++] = f;
+	omci_olt_handle_rx(&ctx);
+	assert(o->prov_tid == tid && o->prov_phase == phase && !rxn);
+}
+
+static void fail_resends(uint16_t me, unsigned int ms)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+	const uint16_t tid = o->prov_tid;
+
+	for (unsigned int i = 1; i <= OMCI_RESENDS; i++) {
+		fail_send_me = me;
+		prov_wait(ms);
+		assert(!fail_send_me && !rxn && o->prov_resends == i && o->prov_tid == tid);
+	}
+	prov_wait(ms);
+}
+
+static void test_prov_send_error(void)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+
+	for (int auth = 0; auth <= 1; auth++) {
+		const uint16_t me = auth ? 131U : 2U;
+
+		/* First send failed, delayed answer after a failed resend,
+		 * then two actual sends separated by a failed resend.
+		 */
+		for (int k = 0; k < 3; k++) {
+			prov_start(auth, k == 0);
+			const uint16_t tid = o->prov_tid;
+			if (!k)
+				unsent_reply();
+			else
+				fail_send_me = me;
+			prov_wait(OMCI_TIMEOUT_SLOW_MS);
+			assert(!fail_send_me && rxn == 1U && o->prov_resends == 1U);
+			if (k == 2) {
+				rxn--;	/* drop the first reply */
+				prov_wait(OMCI_TIMEOUT_SLOW_MS);
+				assert(rxn == 1U && o->prov_resends == 2U);
+			}
+			assert(o->prov_tid == tid && ntohs(rxq[0].tc_id_be) == tid);
+			assert(o->prov_sent == (k == 2 ? 2U : 1U));
+			sl[0].hung = true; /* stop after the first reply */
+			omci_olt_handle_rx(&ctx);
+			assert(o->prov_phase == (auth ? OMCI_PROV_AUTH_LOID : OMCI_PROV_UPLOAD));
+			assert(!o->prov_resends && o->prov_tid != tid && o->omci_loss == (k == 2));
+		}
+
+		/* Exhaust the same retry budget, with zero or one actual send.
+		 * Only the latter can take us up to the re-registration limit.
+		 */
+		for (int sent = 0; sent <= 1; sent++) {
+			prov_start(auth, !sent);
+			o->omci_timeouts = FTTR_REREG_TIMEOUTS - 1U;
+			o->omci_loss = FTTR_REREG_LOSS;
+			if (sent)
+				rxn--;
+			fail_resends(me, OMCI_TIMEOUT_SLOW_MS);
+			assert(!o->prov_phase && o->omci_loss == FTTR_REREG_LOSS);
+			assert(o->omci_timeouts == FTTR_REREG_TIMEOUTS - 1U + sent);
+			assert(fttr_rereg_due(o, fttr_mono_sec()) == sent);
+			if (auth) {
+				assert(o->auth_lost == sent && o->auth_state == FTTR_AUTH_REJECTED);
+				assert(!fttr_onu_service_open(&ctx, o) && o->auth_retry_mono > fttr_mono_sec());
+			}
+		}
+	}
+
+	/* A local upload failure still selects the defaults. A mandatory
+	 * T-CONT Set must stop the run, an optional management probe must not.
+	 */
+	for (int opt = 0; opt <= 1; opt++) {
+		const uint16_t me = opt ? FTTR_ZWRT_ME : 262U;
+
+		prov_start(false, false);
+		o->omci_mgmt_vid = 10U;
+		fail_send_me = 2U;
+		omci_olt_handle_rx(&ctx);
+		assert(o->prov_phase == OMCI_PROV_UPLOAD && !o->prov_sent);
+		fail_resends(2U, OMCI_TIMEOUT_SLOW_MS);
+		assert(o->prov_phase == OMCI_PROV_CONFIG && o->prov_sent == 1U);
+		fail_send_me = me;
+		omci_olt_handle_rx(&ctx);
+		assert(o->prov_phase == OMCI_PROV_CONFIG && !o->prov_sent);
+		fail_resends(me, OMCI_TIMEOUT_MS);
+		assert(!o->prov_phase && !o->omci_timeouts && !o->omci_loss);
+		assert(o->state == (opt ? ONU_STATE_OMCI_SYNCED : ONU_STATE_O5_OPERATION));
+		if (opt) {
+			/* An unsent probe cannot identify a stock slave. Keep the
+			 * service up on a management VLAN change all the same.
+			 */
+			assert(o->omci_zwrt_done && !o->omci_zwrt_known);
+			assert(o->omci_mgmt_state == FTTR_MGMT_FAILED);
+			o->omci_has_iphost = true;
+			ctx.cfg.mgmt_enabled = true;
+			ctx.cfg.mgmt_vid = 12U;
+			assert(o->omci_mgmt_vid == 10U && fttr_onu_service_open(&ctx, o));
+			omci_olt_mgmt_changed(&ctx);
+			assert(o->state == ONU_STATE_OMCI_SYNCED && !o->prov_phase && !rxn);
+			assert(!strcmp(omci_olt_mgmt_state_name(&ctx, o), "failed"));
+
+			/* A prior identification also survives an unsent probe. */
+			o->omci_zwrt_known = true;
+			omci_zwrt_probe_done(o, NULL);
+			assert(!o->omci_zwrt_last && o->omci_mgmt_state == FTTR_MGMT_STOCK);
+			o->omci_zwrt_last = true;
+			o->omci_zwrt_last_caps = FTTR_ZWRT_CAP_MGMT;
+			omci_zwrt_probe_done(o, NULL);
+			assert(o->omci_zwrt_last && o->omci_zwrt_last_caps == FTTR_ZWRT_CAP_MGMT);
+			assert(!o->omci_is_zwrt && o->omci_mgmt_state == FTTR_MGMT_FAILED);
+		}
+	}
+
+	/* A real timeout on the first ME survives a local error on the
+	 * second. Neither is proof of an unsupported ME in accept_any.
+	 */
+	prov_start(true, false);
+	ctx.cfg.loid_mode = FTTR_LOID_ANY;
+	sl[0].mute_me = fttr_loid_me_class(FTTR_LOID_ME_CTC);
+	omci_olt_handle_rx(&ctx);
+	for (unsigned int i = 0; i < OMCI_RESENDS; i++)
+		prov_wait(OMCI_TIMEOUT_MS);
+	fail_send_me = fttr_loid_me_class(FTTR_LOID_ME_ITU);
+	prov_wait(OMCI_TIMEOUT_MS);
+	assert(o->auth_lost && !o->prov_sent && o->auth_try_me == FTTR_LOID_ME_ITU);
+	fail_resends(fttr_loid_me_class(FTTR_LOID_ME_ITU), OMCI_TIMEOUT_MS);
+	assert(!o->auth_unsupp && o->auth_state == FTTR_AUTH_REJECTED && o->omci_timeouts == 1U);
+	assert(!fttr_onu_service_open(&ctx, o));
+
+	/* A previous Get was sent, but the status Set was not. Keep the
+	 * service closed and still follow the normal revoke path.
+	 */
+	prov_start(true, false);
+	const struct zx201_omci_frame oltg = rxq[--rxn];
+	omci_prov_reply(&ctx, o, &oltg);
+	assert(o->prov_phase == OMCI_PROV_AUTH_LOID && rxn == 1U);
+	fail_send_me = fttr_loid_me_class(FTTR_LOID_ME_CTC);
+	omci_olt_handle_rx(&ctx);
+	assert(o->prov_phase == OMCI_PROV_AUTH_SET && o->auth_set_val == 1U);
+	unsent_reply();
+	assert(!fttr_onu_service_open(&ctx, o));
+	fail_resends(fttr_loid_me_class(FTTR_LOID_ME_CTC), OMCI_TIMEOUT_MS);
+	assert(o->prov_phase == OMCI_PROV_AUTH_REVOKE && rxn == 1U);
+	omci_olt_handle_rx(&ctx);
+	assert(o->auth_state == FTTR_AUTH_REJECTED && !fttr_onu_service_open(&ctx, o));
+	assert(!o->auth_lost && !o->omci_timeouts);
+	printf("OMCI provisioning and LOID send errors: passed\n");
 }
 
 static void test_due(void)
@@ -2102,6 +2297,7 @@ static void fail_poll(uint16_t me)
 
 	fail_send_me = me;
 	assert(omci_olt_poll_onu_telemetry(&ctx, o) == -ENOBUFS);
+	assert(failed_send.msg_type == OMCI_ACT_GET);
 	assert(!fail_send_me && !rxn && !o->poll_ms && !o->poll_due);
 	assert(o->telemetry_turn == turn + 1U && o->sync_unanswered == unanswered);
 }
@@ -2919,6 +3115,7 @@ int main(void)
 	test_omci_get();
 	test_omci_pm();
 	test_auth_timeouts();
+	test_prov_send_error();
 	test_solo_omci_relock();
 	test_solo_omci_relock_bounds();
 	test_solo_dark();

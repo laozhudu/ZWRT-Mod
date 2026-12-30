@@ -623,12 +623,13 @@ struct fttr_onu {
 	int64_t last_seen_mono;
 	int64_t assign_mono;	/* last Assign_ONU-ID, bounds O4 */
 	int64_t provision_mono;	/* last sign of progress in OMCI provisioning */
-	int64_t prov_sent_ms;	/* when the request in flight was sent */
+	int64_t prov_sent_ms;	/* time of the last send attempt, even on a local failure */
 	uint16_t prov_tid;	/* its transaction ID */
 	uint16_t prov_step;
 	uint16_t prov_total;	/* MIB upload length */
 	uint8_t prov_phase;	/* enum omci_prov_phase */
-	uint8_t prov_resends;
+	uint8_t prov_resends;	/* retry slots used, including local failures */
+	uint8_t prov_sent;	/* successful sends of this transaction, including the first */
 	bool prov_failed;	/* a request the service depends on was rejected */
 	bool mib_counts;	/* its MIB data sync was not 0 since it was provisioned */
 	/* Asked for its service objects, because the counter is 0 */
@@ -699,7 +700,7 @@ struct fttr_onu {
 	uint16_t omci_iphost;	/* ME 134 */
 	uint16_t omci_mgmt_vid;	/* VID this provisioning run uses, 0 = none */
 	/* ZWRT marker probe of this run; reset when the run starts */
-	bool omci_zwrt_done;	/* probe answered, refused or timed out */
+	bool omci_zwrt_done;	/* probe complete, including local send failure */
 	bool omci_is_zwrt;
 	uint16_t omci_zwrt_caps;
 	uint8_t omci_zwrt_mac[6];
