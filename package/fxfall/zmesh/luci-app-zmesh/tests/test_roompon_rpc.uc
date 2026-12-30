@@ -161,10 +161,12 @@ service_calls(false, "\toption mesh_id 'KeepThis'\n\toption backhaul_channel '14
 
 /* The user already runs an 802.11s iface. Saving unrelated settings must
  * neither switch it off nor install a second mesh0 policy over it. */
-service_calls(false, null, true, () => {
+const preset = "\toption mesh_id 'Preset'\n\toption mesh_key 'preset-test'\n" +
+	"\toption backhaul_channel '149'\n\toption mesh_rssi_threshold '-71'\n";
+service_calls(false, preset, true, () => {
 	const manual = "config wifi-device 'radio1'\n\toption channel '100'\n" +
 		"config wifi-iface 'user_mesh'\n\toption mode 'mesh'\n\toption device 'radio1'\n" +
-		"\toption mesh_id 'Custom'\n\toption mesh_rssi_threshold '-65'\n";
+		"\toption mesh_id 'Custom'\n\toption key 'manual-test'\n\toption mesh_rssi_threshold '-65'\n";
 	writefile(D + '/etc/wireless', manual);
 	check(have().uci_mesh_backhaul && !have().backhaul_available, 'backhaul: existing UCI mesh without helper');
 	const saved = m.save_advanced.call({ args: { payload: { roam_11r_mode: '0' } } });
@@ -185,6 +187,19 @@ service_calls(false, null, true, () => {
 	check(policy('wireless', { backhaul_channel: '100', mesh_id: 'Updated', mesh_rssi_threshold: -68 }).ok &&
 		have().uci_mesh_backhaul && have().mesh_id == 'Updated' && have().mesh_rssi_threshold == -68,
 		'backhaul: existing manual mesh can still be edited');
+	/* Older clients submit the manual fields on the first save. On a second
+	 * save the manual interface is already disabled and the form omits them. */
+	const current = have();
+	check(policy('wired', { mesh_id: current.mesh_id, mesh_key: current.mesh_key,
+		mesh_rssi_threshold: current.mesh_rssi_threshold }).ok && !have().uci_mesh_backhaul,
+		'backhaul: selecting wired explicitly disables the manual interface');
+	const kept = () => {
+		const cfg = have();
+		return cfg.mesh_id == 'Preset' && cfg.mesh_key == 'preset-test' &&
+			cfg.backhaul_channel == '149' && cfg.mesh_rssi_threshold == -71;
+	};
+	check(kept(), 'backhaul: manual values never replace mesh0 presets');
+	check(policy('wired').ok && kept(), 'backhaul: a second wired save keeps the presets too');
 	check(reloads() == 0, 'backhaul: no mesh0 watcher for a manual mesh');
 	unlink(D + '/backhaul');
 	return {};

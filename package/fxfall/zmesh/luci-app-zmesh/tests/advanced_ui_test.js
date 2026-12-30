@@ -54,14 +54,23 @@ assert.deepEqual(render({}, { has_local_wifi: false }).options, [ 'wired' ]);
 
 for (const installed of [ false, true ]) {
 	page = render({ backhaul_available: installed, backhaul_mode: 'wireless', uci_mesh_backhaul: true,
-		mesh_id: 'Custom', backhaul_channel: '100' });
+		mesh_id: 'Custom', mesh_key: 'manual-test', mesh_rssi_threshold: -65, backhaul_channel: '100' });
 	assert.deepEqual(page.options, [ 'wired', 'wireless' ]);
 	assert.ok(page.mesh && page.channel.attr.disabled);
 	assert.equal(page.channel.value, '100');
 	page.save();
 	assert.equal(sent.mesh_id, 'Custom');
+	assert.equal(sent.mesh_key, 'manual-test');
+	assert.equal(sent.mesh_rssi_threshold, -65);
 	assert.ok(!('backhaul_channel' in sent));
 	assert.equal(sent.backhaul_mode, 'wireless');
+	page.mode.value = 'wired';
+	for (let i = 0; i < 2; i++) {
+		page.save();
+		assert.equal(sent.backhaul_mode, 'wired');
+		for (const field of [ 'mesh_id', 'mesh_key', 'mesh_rssi_threshold', 'backhaul_channel' ])
+			assert.ok(!(field in sent), 'switching away from a manual mesh must not copy ' + field);
+	}
 }
 page = render({ backhaul_mode: 'auto', backhaul_available: true });
 assert.deepEqual(page.options, [ 'auto', 'wired', 'wireless' ]);

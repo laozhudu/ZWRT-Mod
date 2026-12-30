@@ -263,7 +263,7 @@ function cancel_pair_wps() {
 }
 
 function start_pair_wps(seconds) {
-	cancel_pair_wps();
+	const previous = cancel_pair_wps();
 	const aps = [];
 	const until_mono = mono_time() + seconds;
 	for (let obj in list_hostapd_objects()) {
@@ -272,12 +272,16 @@ function start_pair_wps(seconds) {
 		if (hostapd_do(obj, 'wps_start', null))
 			push(aps, obj);
 	}
+	const result = { wps_started: length(aps) };
+	if (previous.warning)
+		result.warning = previous.warning;
 	if (length(aps) && !write_json_file(PAIR_WPS_FILE, { aps, until_mono })) {
 		for (let obj in aps)
 			hostapd_do(obj, 'wps_cancel', null);
-		return { wps_started: 0, warning: '无法记录 WPS 状态，仅开启 Mesh 配对' };
+		result.wps_started = 0;
+		result.warning = (previous.warning ? previous.warning + '。' : '') + '无法记录 WPS 状态，仅开启 Mesh 配对';
 	}
-	return { wps_started: length(aps) };
+	return result;
 }
 
 function gen_random_hex16() {
@@ -4832,7 +4836,8 @@ const methods = {
 				uci.set('zmesh', 'global', 'backhaul_policy', bh_policy);
 				uci.delete('zmesh', 'global', 'backhaul_mode');
 				uci.delete('zmesh', 'global', 'backhaul_band');
-				if (has_11s) {
+				/* Fields from a manual interface do not belong to this preset. */
+				if (has_11s && !uci_mesh) {
 					if (p.backhaul_channel != null)
 						uci.set('zmesh', 'global', 'backhaul_channel', bh_ch);
 					if (p.mesh_id != null)

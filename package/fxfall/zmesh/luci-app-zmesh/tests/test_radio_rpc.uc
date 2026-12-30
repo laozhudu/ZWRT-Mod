@@ -285,6 +285,21 @@ refuse = { wps_cancel: 'Not supported' };
 r = mesh({ cmd: 'stop_pair' });
 check([ r.ok, r.wps_cancelled, !!r.warning ], [ true, 0, true ], 'pair: zmeshd still stops if WPS cancellation fails');
 refuse = {};
+mesh({ cmd: 'open_pair' });
+calls = [];
+refuse = { wps_cancel: 'Not supported' };
+hap['phy0.0-ap0'].wps_status = { pbc_status: 'Active' };
+hap['phy2-ap0'] = {};
+r = mesh({ cmd: 'open_pair' });
+check([ r.ok, !!r.warning, r.wps_started, cancelled() ], [ true, true, 1, [ 'hostapd.phy0.0-ap0' ] ],
+	'pair: reopening reports an old WPS window that did not close');
+calls = [];
+refuse = {};
+r = mesh({ cmd: 'stop_pair' });
+check([ r.ok, r.wps_cancelled, cancelled() ], [ true, 1, [ 'hostapd.phy2-ap0' ] ],
+	'pair: the new WPS window can still be closed');
+delete hap['phy0.0-ap0'].wps_status;
+delete hap['phy2-ap0'];
 function client(p) {
 	writefile(D + '/ctl.args', '');
 	calls = [];

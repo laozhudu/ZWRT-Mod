@@ -352,6 +352,8 @@ return view.extend({
 			'class': 'zmesh-btn zmesh-btn-primary',
 			'click': function() {
 				saveAdvBtn.setAttribute('disabled', 'disabled');
+				/* The form stays open after a manual interface is disabled. */
+				var save11s = managed11s || (cfg.uci_mesh_backhaul && bhModeSel.value === 'wireless');
 				api.saveAdvanced({
 					roam_11r_mode: r11Sel.value,
 					roam_11r: r11Sel.value,
@@ -378,9 +380,9 @@ return view.extend({
 					beacon_interval: Number(beaconIntIn.value),
 					backhaul_mode: bhModeSel.value,
 					backhaul_channel: managed11s ? bhChSel.value : undefined,
-					mesh_id: has11s ? meshIdIn.value : undefined,
-					mesh_key: has11s ? meshKeyIn.value : undefined,
-					mesh_rssi_threshold: has11s ? Number(meshRssiIn.value) : undefined,
+					mesh_id: save11s ? meshIdIn.value : undefined,
+					mesh_key: save11s ? meshKeyIn.value : undefined,
+					mesh_rssi_threshold: save11s ? Number(meshRssiIn.value) : undefined,
 					woe_hw_offload: woe.supported ? woeChk.checked : undefined,
 					wps_gate_1905: wpsGateChk.checked,
 					acl_mode: aclModeSel.value,
