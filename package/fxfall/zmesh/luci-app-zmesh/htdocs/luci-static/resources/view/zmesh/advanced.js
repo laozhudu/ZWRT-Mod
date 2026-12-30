@@ -83,11 +83,32 @@ return view.extend({
 		var roamForceChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_force ? 'checked' : null, 'disabled': disAttr });
 		var beaconIntIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '40', 'max': '1000', 'value': String(cfg.beacon_interval || 100), 'disabled': disAttr });
 
-		var bhModeSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, [
-			E('option', { 'value': 'auto', 'selected': cfg.backhaul_mode === 'auto' ? 'selected' : null }, _('Wired first; auto-failover to wireless backhaul')),
-			E('option', { 'value': 'wired', 'selected': cfg.backhaul_mode !== 'auto' && cfg.backhaul_mode !== 'wireless' ? 'selected' : null }, _('Wired Backhaul Only')),
-			E('option', { 'value': 'wireless', 'selected': cfg.backhaul_mode === 'wireless' ? 'selected' : null }, _('Wireless Backhaul Only (802.11s)'))
-		]);
+		/* Without mesh0, both non-wired policies allow WDS on the main AP.
+		 * Keep the stored policy when saving unrelated settings. */
+		var managed11s = cfg.backhaul_available !== false && !cfg.uci_mesh_backhaul;
+		var has11s = managed11s || !!cfg.uci_mesh_backhaul;
+		var bhMode = cfg.backhaul_mode || 'wired';
+		var bhOptions = [];
+		function bhOption(mode, label) {
+			bhOptions.push(E('option', { 'value': mode, 'selected': bhMode === mode ? 'selected' : null }, label));
+		}
+		if (managed11s)
+			bhOption('auto', _('Wired first; auto-failover to wireless backhaul'));
+		bhOption('wired', _('Wired Backhaul Only'));
+		if (has11s)
+			bhOption('wireless', _('Wireless Backhaul Only (802.11s)'));
+		else if (dash.has_local_wifi !== false || bhMode !== 'wired')
+			bhOption(bhMode === 'wireless' ? 'wireless' : 'auto', _('Allow EasyMesh WDS backhaul'));
+		var bhModeSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, bhOptions);
+		var bhHint;
+		if (managed11s)
+			bhHint = _('Wireless backhaul moves the 5G radio of the controller to this channel, and that of a node while it needs it. A move never starts a radar check, so 160 MHz may become 80 MHz; to keep 160 MHz, set the 5G radio itself to this channel. A node must have been connected by cable or fibre once to get the key.');
+		else if (has11s)
+			bhHint = _('Using the existing 802.11s interface. Change its channel in Network → Wireless.');
+		else if (dash.has_local_wifi === false)
+			bhHint = _('No local Wi-Fi radio detected.');
+		else
+			bhHint = _('EasyMesh WDS uses the main Wi-Fi network on compatible nodes. Install zmesh-backhaul for automatic 802.11s failover.');
 		var bhChOpts = [ '36', '40', '44', '48', '149', '153', '157', '161', '165' ];
 		var curBhCh = String(cfg.backhaul_channel || '36');
 		var bhChLabel = _('5G Channel');
@@ -103,7 +124,7 @@ return view.extend({
 			bhChNodes.push(E('option', { 'value': curBhCh, 'selected': 'selected' },
 				(bhChLabel + ' ') + curBhCh + curTag));
 		}
-		var bhChSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, bhChNodes);
+		var bhChSel = E('select', { 'class': 'zmesh-select', 'disabled': managed11s ? disAttr : 'disabled' }, bhChNodes);
 		var meshIdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mesh_id || 'ZMesh-11S-BACKHAUL', 'disabled': disAttr });
 		var meshKeyIn = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.mesh_key || '', 'placeholder': _('8~63 character key; leave empty to keep current'), 'disabled': disAttr });
 		var meshRssiVal = (cfg.mesh_rssi_threshold !== undefined && cfg.mesh_rssi_threshold !== null) ? String(cfg.mesh_rssi_threshold) : '-78';
@@ -356,10 +377,10 @@ return view.extend({
 					roam_force: roamForceChk.checked,
 					beacon_interval: Number(beaconIntIn.value),
 					backhaul_mode: bhModeSel.value,
-					backhaul_channel: bhChSel.value,
-					mesh_id: meshIdIn.value,
-					mesh_key: meshKeyIn.value,
-					mesh_rssi_threshold: Number(meshRssiIn.value),
+					backhaul_channel: managed11s ? bhChSel.value : undefined,
+					mesh_id: has11s ? meshIdIn.value : undefined,
+					mesh_key: has11s ? meshKeyIn.value : undefined,
+					mesh_rssi_threshold: has11s ? Number(meshRssiIn.value) : undefined,
 					woe_hw_offload: woe.supported ? woeChk.checked : undefined,
 					wps_gate_1905: wpsGateChk.checked,
 					acl_mode: aclModeSel.value,
@@ -564,12 +585,11 @@ return view.extend({
 					]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Beacon Interval (40~1000 ms)')), beaconIntIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Backhaul Link Policy')), bhModeSel ]),
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Wireless Backhaul Channel')), bhChSel ]),
-					cfg.backhaul_available === false ? E('p', { 'class': 'alert-message warning' }, _('The package zmesh-backhaul is not installed: there is no wireless backhaul, only the wired one is used.')) : '',
-					E('p', { 'class': 'zmesh-sub' }, _('Wireless backhaul moves the 5G radio of the controller to this channel, and that of a node while it needs it. A move never starts a radar check, so 160 MHz may become 80 MHz; to keep 160 MHz, set the 5G radio itself to this channel. A node must have been connected by cable or fibre once to get the key.')),
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Mesh ID')), meshIdIn ]),
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Key')), meshKeyIn ]),
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Min Join RSSI')), meshRssiIn ]),
+					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Wireless Backhaul Channel')), bhChSel ]) : '',
+					E('p', { 'class': 'zmesh-sub' }, bhHint),
+					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Mesh ID')), meshIdIn ]) : '',
+					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Key')), meshKeyIn ]) : '',
+					has11s ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Min Join RSSI')), meshRssiIn ]) : '',
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('Wireless Hardware Offload (WOE)')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [

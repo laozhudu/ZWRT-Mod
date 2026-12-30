@@ -380,6 +380,93 @@ wifi default_radio1 5G Home-5 psk2 homekey-5
 profile Home psk2 homekey-1 Home-5 psk2 homekey-5
 stable
 
+# WDS belongs only to the primary LAN AP. Keep the user's options when
+# the primary changes, an AC takes over or the box becomes an agent.
+wds() {
+	check "$name" "$1 wds/multi_ap/wps_pushbutton" \
+		"$(opt "$W" "$1" wds) $(opt "$W" "$1" multi_ap) $(opt "$W" "$1" wps_pushbutton)" "$2"
+}
+name=wds; fresh
+put "$W" default_radio0 wds 0
+put "$W" default_radio0 multi_ap 2
+put "$W" default_radio1 wps_pushbutton 0
+cat >> "$W" <<-'EOF'
+
+config wifi-iface 'extra'
+	option device 'radio1'
+	option network 'lan'
+	option mode 'ap'
+	option ssid 'Extra'
+	option encryption 'psk2'
+	option key 'extra-key'
+EOF
+save Home psk2 homekey-1 Home-5 sae-mixed homekey-5
+wds default_radio0 "0 2 <unset>"
+wds default_radio1 "<unset> <unset> 0"
+put "$Z" global backhaul_policy auto
+sync
+wds default_radio0 "1 3 1"
+wds default_radio1 "1 3 1"
+wds extra "<unset> <unset> <unset>"
+stable
+put "$Z" global backhaul_policy wireless
+put "$W" default_radio1 disabled 1
+sync
+wds default_radio1 "<unset> <unset> 0"
+wds extra "1 3 1"
+put "$W" default_radio0 multi_ap 1
+put "$Z" global backhaul_policy wired
+sync
+wds default_radio0 "0 1 <unset>"
+wds extra "<unset> <unset> <unset>"
+stable
+
+name=wds-ac; fresh
+put "$Z" global backhaul_policy wireless
+save Home psk2 homekey-1 Home-5 sae-mixed homekey-5
+wds default_radio1 "1 3 1"
+printf "\nconfig wlan_profile 'store'\n\toption ssid 'Store'\n" >> "$Z"
+sync
+wds default_radio0 "<unset> <unset> <unset>"
+wds default_radio1 "<unset> <unset> <unset>"
+stable
+
+name=wds-no-profile; fresh
+put "$W" default_radio0 wds 0
+put "$W" default_radio1 wps_pushbutton 0
+put "$Z" global backhaul_policy auto
+save Home psk2 homekey-1 Home-5 sae-mixed homekey-5
+wds default_radio1 "1 3 1"
+put "$Z" global backhaul_policy wired
+put "$Z" global ssid
+put "$W" default_radio0 multi_ap 1
+sync
+wds default_radio0 "0 1 <unset>"
+wds default_radio1 "<unset> <unset> 0"
+wifi default_radio0 "keep AP" Home psk2 homekey-1
+stable
+
+name=wds-no-radio; fresh
+put "$Z" global backhaul_policy auto
+save Home psk2 homekey-1 Home-5 sae-mixed homekey-5
+wds default_radio0 "1 3 1"
+awk '$1 == "config" { drop = $2 == "wifi-device" } !drop' "$W" > "$T/no-radio"
+cp "$T/no-radio" "$W"
+sync
+wds default_radio0 "<unset> <unset> <unset>"
+wds default_radio1 "<unset> <unset> <unset>"
+stable
+
+name=wds-agent; fresh
+put "$Z" global backhaul_policy auto
+save Home psk2 homekey-1 Home-5 sae-mixed homekey-5
+wds default_radio0 "1 3 1"
+put "$Z" global role agent
+sync
+wds default_radio0 "<unset> <unset> <unset>"
+wds default_radio1 "<unset> <unset> <unset>"
+stable
+
 if [ "$fails" -ne 0 ]; then
 	echo "$fails failure(s)"
 	exit 1

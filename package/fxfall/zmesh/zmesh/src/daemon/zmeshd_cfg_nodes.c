@@ -1004,10 +1004,13 @@ ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path
 	}
 
 	memset(&st->bh, 0, sizeof(st->bh));
-	if (json_get_str(buf, "backhaul_policy", s, sizeof(s)))
+	st->bh_policy = ZMESH_BH_MODE_WIRED;
+	if (json_get_str(buf, "backhaul_policy", s, sizeof(s))) {
 		st->bh.mode = strcmp(s, "auto") == 0 ? ZMESH_BH_MODE_AUTO :
 			      strcmp(s, "wireless") == 0 ? ZMESH_BH_MODE_WIRELESS :
 			      ZMESH_BH_MODE_WIRED;
+		st->bh_policy = st->bh.mode;
+	}
 	if (json_get_int(buf, "backhaul_channel", &iv) && iv > 0 && iv <= 255)
 		st->bh.channel = (uint8_t)iv;
 	if (json_get_str(buf, "mesh_id", s, sizeof(s)))
@@ -1017,7 +1020,8 @@ ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path
 	st->bh.present = st->bh.mode != ZMESH_BH_MODE_WIRED &&
 			 zmesh_bh_channel_ok(st->bh.channel) && st->bh.mesh_id[0] &&
 			 strlen(st->bh.key) >= 8U;
-	if (st->bh.mode != ZMESH_BH_MODE_WIRED && !st->bh.present)
+	if (st->bh.mode != ZMESH_BH_MODE_WIRED && !st->bh.present &&
+	    (st->bh.mesh_id[0] || st->bh.key[0]))
 		fprintf(stderr, "zmeshd: wireless backhaul not usable: channel %u has to be 36-48 or 149-165, the key 8 characters or longer\n",
 			(unsigned)st->bh.channel);
 	if (!st->bh.present)
@@ -1472,6 +1476,22 @@ static bool can_override_node_proto(const struct zmeshd_state *st,
 	       proto_specificity_tier(&st->ir, dst->proto_id);
 }
 
+/* A module may reconnect a node directly, or its first report may arrive
+ * before age_nodes() notices the return. Reset the old path exactly once. */
+ZMESHD_FUNC void node_begin_backhaul_session(struct zmeshd_state *st, size_t idx)
+{
+	struct zmesh_node_ir *nd = &st->nodes[idx];
+	struct zmesh_node_ext *ext = &st->node_ext[idx];
+
+	if (nd->online && !ext->backhaul_stale)
+		return;
+	nd->link_tier = 0U;
+	nd->hops = 0U;
+	nd->backhaul = ZMESH_LINK_WIRED;
+	ext->fdb_port[0] = '\0';
+	ext->backhaul_stale = false;
+}
+
 ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 			   const struct zmesh_node_ir *in,
 			   bool *is_new_out)
@@ -1529,13 +1549,19 @@ ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 		if (in->tx_status[0])
 			(void)snprintf(dst->tx_status, sizeof(dst->tx_status), "%s", in->tx_status);
 		dst->role = in->role;
+		node_begin_backhaul_session(st, (size_t)idx);
 		/* Only the node itself knows; other frames say wired */
 		if (in->link_tier != 0U)
 			dst->link_tier = in->link_tier;
-		dst->backhaul = dst->link_tier != 0U ?
-				(zmesh_backhaul_tier_t)(dst->link_tier - 1U) : in->backhaul;
 		if (in->hops > 0U)
 			dst->hops = in->hops;
+		if (dst->link_tier || dst->hops > 1U || in->backhaul != ZMESH_LINK_WIRED)
+			st->node_ext[idx].fdb_port[0] = '\0';
+		if (dst->link_tier != 0U)
+			dst->backhaul = (zmesh_backhaul_tier_t)(dst->link_tier - 1U);
+		else if (!zmeshd_datapath_is_wds_if(st->node_ext[idx].fdb_port))
+			/* Ordinary discovery frames must not flap a detected WDS link. */
+			dst->backhaul = in->backhaul;
 		if (in->link_rssi_dbm < 0)
 			dst->link_rssi_dbm = in->link_rssi_dbm;
 		if (in->link_tx_mbps > 0U)
@@ -1668,6 +1694,8 @@ ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 	if (st->node_count >= ZMESH_MAX_NODES)
 		return -1;
 	st->nodes[st->node_count] = *in;
+	if (in->link_tier != 0U)
+		st->nodes[st->node_count].backhaul = (zmesh_backhaul_tier_t)(in->link_tier - 1U);
 	st->nodes[st->node_count].online = true;
 	st->nodes[st->node_count].rx_packets = 1U;
 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
@@ -1924,6 +1952,7 @@ ZMESHD_FUNC struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 		nd = &st->nodes[idx];
 		if (can_override_node_proto(st, nd, proto_id))
 			node_set_proto(st, (size_t)idx, proto_id);
+		node_begin_backhaul_session(st, (size_t)idx);
 		nd->online = true;
 		nd->rx_packets++;
 		nd->last_seen_ms = zmesh_mono_ms();

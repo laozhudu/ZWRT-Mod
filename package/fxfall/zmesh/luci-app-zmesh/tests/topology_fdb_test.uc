@@ -65,7 +65,7 @@ function check(cond, msg) {
 	}
 }
 
-function run_topo(fdb, net_maps, raw_nodes, opts) {
+function topology_nodes(fdb, net_maps, raw_nodes, opts) {
 	opts = opts || {};
 	global.__fdb_map = fdb;
 	global.__net_maps = net_maps;
@@ -80,7 +80,11 @@ function run_topo(fdb, net_maps, raw_nodes, opts) {
 		[],
 		opts.agent_info || null
 	);
-	const list = (type(res) == 'array') ? res : (res.nodes || []);
+	return (type(res) == 'array') ? res : (res.nodes || []);
+}
+
+function run_topo(fdb, net_maps, raw_nodes, opts) {
+	const list = topology_nodes(fdb, net_maps, raw_nodes, opts);
 	const by_mac = {};
 	for (let i = 0; i < length(list); i++) {
 		const key = (i == 0) ? 'ctrl' : list[i].al_mac;
@@ -176,6 +180,20 @@ function run_topo(fdb, net_maps, raw_nodes, opts) {
 	);
 	check(length(m.ctrl) == 1 && m.ctrl[0].mac == CLI2,
 	      '7. agent_mode excludes uplink_port clients from local Pass 2');
+}
+
+/* An FDB entry records the first hop, not every link in a chain. */
+for (let c in [
+	[ 'phy1-ap0', 1, 'ethernet', 'wired' ],
+	[ 'mesh0', 2, 'ethernet', 'wired' ],
+	[ 'mesh0', 1, 'ethernet', '80211s' ],
+	[ 'phy1-mesh0', 1, 'ethernet', '80211s' ],
+	[ 'phy1-ap0.sta1', 1, 'wifi_4addr', 'wds' ],
+	[ 'apcli0', 1, 'wifi_ie', 'mwds' ]
+]) {
+	const nodes = topology_nodes({ [NODE_A]: c[0] }, { ip_by_mac: {}, host_by_mac: {}, arp_alive: {} },
+		[ { al_mac: NODE_A, online: true, hops: c[1], backhaul_type: c[2] } ]);
+	check(nodes[1].backhaul_type == c[3], `FDB ${c[0]}, hops=${c[1]}, ${c[2]} -> ${c[3]}`);
 }
 
 exit(ok ? 0 : 1);

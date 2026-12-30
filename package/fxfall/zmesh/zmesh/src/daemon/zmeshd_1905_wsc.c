@@ -429,6 +429,7 @@ static void node_went_offline(struct zmeshd_state *st, size_t idx)
 	struct zmesh_node_ir *nd = &st->nodes[idx];
 	uint8_t r, c;
 
+	st->node_ext[idx].backhaul_stale = true;
 	for (c = 0U; c < st->node_client_cnt[idx]; ++c)
 		zmeshd_roam_notify_sta_left(&st->roam, nd->al_mac,
 					    st->node_clients[idx][c].info.mac, NULL);
@@ -465,6 +466,7 @@ ZMESHD_FUNC void age_nodes(struct zmeshd_state *st, uint64_t now_ms)
 			continue;
 		}
 		if (st->node_ext[i].down) {
+			node_begin_backhaul_session(st, i);
 			/* It may have rebooted: neighbours and metric policy are gone */
 			st->node_ext[i].down = false;
 			block_again(&st->node_ext[i], 0ULL);
@@ -975,6 +977,13 @@ static unsigned int wsc_band_intents(struct zmeshd_state *st, unsigned int band,
 	return hb->bss_count;
 }
 
+/* EasyMesh WDS is independent of the optional 802.11s profile. */
+static uint8_t primary_map_role(const struct zmeshd_state *st)
+{
+	return st->bh_policy == ZMESH_BH_MODE_WIRED ? ZMESH_MAP_FRONTHAUL :
+		(ZMESH_MAP_FRONTHAUL | ZMESH_MAP_BACKHAUL);
+}
+
 static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 			    const uint8_t ruid[6], uint16_t mid,
 			    const struct zmesh_tlv_index *tlvs)
@@ -1006,8 +1015,10 @@ static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 	rc = host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, 0U,
 				 st->m2_tlv_buf, len);
 	zmesh_wipe_secret(st->m2_tlv_buf, len);
-	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu acd=%d rc=%d\n",
-		band_name((uint8_t)band), n, len, wsc_m2_manufacturer(st) != NULL, rc);
+	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu map=0x%02x acd=%d rc=%d\n",
+		band_name((uint8_t)band), n, len,
+		(unsigned)st->wsc_sess.map_bss_flags,
+		wsc_m2_manufacturer(st) != NULL, rc);
 	return rc == (int)ZMESH_OK;
 }
 
@@ -1292,6 +1303,8 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		(unsigned)st->wsc_sess.peer_rf_bands,
 		st->wsc_sess.m1_len);
 
+	/* Both stock per-band and ordinary agents use the primary BSS role. */
+	st->wsc_sess.map_bss_flags = primary_map_role(st);
 	/* Stock ZTE agent with zte_acd on, one-band M1: every BSS of that band */
 	if (wsc_m2_per_band(st, src_mac, ruid, mid, tlvs)) {
 		m2rf[0] = st->wsc_sess.peer_rf_bands;
@@ -1325,6 +1338,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		st->node_renew[nidx].rcfg = true;
 	if (nidx >= 0 && with_acl)
 		st->node_renew[nidx].acl = true;
+
 	m2n = zmesh_wsc_m2_plan(&st->intent, st->wsc_sess.peer_rf_bands,
 				peer_caps, m2i, m2rf);
 	if (m2n == 1U && zmesh_intent_band_mask(&st->intent) != 0U &&
@@ -1338,9 +1352,10 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 
 		append_r2_tsep_to_m2(st, nidx, tlvs, txbuf, sizeof(st->tx_frag_buf), &txlen);
 		for (mi = 0U; mi < m2n; ++mi)
-			fprintf(stderr, "zmeshd: WSC M2 tx len=%zu tlv=%zu/%zu rf=0x%02x ssid=%s akm=0x%x\n",
+			fprintf(stderr, "zmeshd: WSC M2 tx len=%zu tlv=%zu/%zu rf=0x%02x ssid=%s akm=0x%x map=0x%02x\n",
 				txlen, mi + 1U, m2n, (unsigned)m2rf[mi],
-				m2i[mi].ssid, (unsigned)m2i[mi].akm_mask);
+				m2i[mi].ssid, (unsigned)m2i[mi].akm_mask,
+				(unsigned)st->wsc_sess.map_bss_flags);
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
 		wsc_m2_sent(st, src_mac, widx, bands, m2i, m2rf, m2n);
 	}
@@ -1790,6 +1805,7 @@ ZMESHD_FUNC bool broadcast_autocfg_renew(struct zmeshd_state *st)
 ZMESHD_FUNC void renew_profile_loaded(struct zmeshd_state *st)
 {
 	uint32_t crc = 0xFFFFFFFFU, crc_all, crc_bh, crc_acl, pol;
+	const uint8_t map_role = primary_map_role(st);
 	bool changed;
 	size_t i;
 
@@ -1801,6 +1817,9 @@ ZMESHD_FUNC void renew_profile_loaded(struct zmeshd_state *st)
 		crc = nr_crc32_step(crc, p->passphrase, sizeof(p->passphrase));
 		crc = nr_crc32_step(crc, &p->akm_mask, sizeof(p->akm_mask));
 	}
+	/* Unlike the optional 802.11s settings this goes to every WSC agent.
+	 * Auto and wireless have the same role, wired changes it. */
+	crc = nr_crc32_step(crc, &map_role, sizeof(map_role));
 	crc_all = !st->fh_cfg.zte_acd ? crc :
 		  nr_crc32_step(0xFFFFFFFFU, &st->fh, sizeof(st->fh));
 	crc_bh = nr_crc32_step(0xFFFFFFFFU, &st->bh, sizeof(st->bh));

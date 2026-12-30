@@ -173,6 +173,7 @@ const no_reload = ('--no-reload' in ARGV);
 const ZMESH_UNSET = '__unset__';
 /* What the Mesh profile and a user AP share */
 const WIFI_OPTS = [ 'ssid', 'encryption', 'key', 'hidden' ];
+const WDS_OPTS = { wds: '1', multi_ap: '3', wps_pushbutton: '1' };
 const confdir = getenv('ZMESH_UCI_CONFDIR');
 const dry_run = (getenv('ZMESH_DRY_RUN') == '1');
 const uci = confdir ? cursor(confdir) : cursor();
@@ -531,6 +532,35 @@ function sched_undo() {
 	return length(devs) > 0;
 }
 
+/* Leave a later manual change alone, even when the AP changes owners. */
+function restore_saved(s, opt) {
+	const sn = s['.name'], orig = s[`zmesh_orig_${opt}`], wrote = s[`zmesh_set_${opt}`];
+	if (orig == null)
+		return false;
+	if (wrote == null || '' + (s[opt] ?? ZMESH_UNSET) == '' + wrote) {
+		if (orig == ZMESH_UNSET)
+			uci.delete('wireless', sn, opt);
+		else
+			uci.set('wireless', sn, opt, orig);
+	}
+	uci.delete('wireless', sn, `zmesh_orig_${opt}`);
+	return true;
+}
+
+/* A former primary must not keep advertising the controller's WDS role. */
+function release_wds(s) {
+	let dirty = false;
+	for (let opt, val in WDS_OPTS) {
+		if (restore_saved(s, opt))
+			dirty = true;
+		if (s[`zmesh_set_${opt}`] != null) {
+			uci.delete('wireless', s['.name'], `zmesh_set_${opt}`);
+			dirty = true;
+		}
+	}
+	return dirty;
+}
+
 /*
  * Put the user's Wi-Fi back. with_markers=false only removes what the old
  * zte-meshd left behind (managed VAPs/MLD, suspended user APs) and keeps the
@@ -559,8 +589,11 @@ function restore_wireless(with_markers) {
 			uci.delete('wireless', sn, 'zmesh_suspended');
 			dirty = true;
 		}
-		if (!with_markers)
+		if (!with_markers) {
+			if (agent_owned && s['.type'] == 'wifi-iface' && release_wds(s))
+				dirty = true;
 			continue;
+		}
 		for (let k, v in s) {
 			if (index(k, 'zmesh_set_') == 0) {
 				uci.delete('wireless', sn, k);
@@ -569,15 +602,7 @@ function restore_wireless(with_markers) {
 			}
 			if (index(k, 'zmesh_orig_') != 0)
 				continue;
-			const opt = substr(k, 11);
-			const wrote = s[`zmesh_set_${opt}`];
-			if (wrote != null && '' + (s[opt] ?? ZMESH_UNSET) != '' + wrote) {
-				/* Changed by the user since: that value stays */
-			} else if (v == ZMESH_UNSET)
-				uci.delete('wireless', sn, opt);
-			else
-				uci.set('wireless', sn, opt, v);
-			uci.delete('wireless', sn, k);
+			restore_saved(s, substr(k, 11));
 			dirty = true;
 		}
 		if (s.zmesh_fh != null) {
@@ -680,12 +705,14 @@ if (want_restore) {
 }
 if (agent_owned) {
 	/* Left from the time as a controller: zmesh-agent would take them for its own APs */
-	const undone = sched_undo();
+	let undone = sched_undo();
 	const left = [];
 	uci.foreach('wireless', 'wifi-iface', (s) => {
 		const sn = s['.name'] || '';
 		if (extra_section(sn) || (ac_section(sn) && s.zmesh_managed != '1'))
 			push(left, s['.name']);
+		else if (release_wds(s))
+			undone = true;
 	});
 	for (let sn in left)
 		uci.delete('wireless', sn);
@@ -951,20 +978,25 @@ for (let r in radios)
 	r.shared = length(filter(radios, (o) => o != r && base_band(o.band) == base_band(r.band) &&
 		o.sec.path == r.sec.path && o.sec.phy == r.sec.phy)) > 0;
 
-if (length(radios) == 0)
-	exit(0);
-
-const bootstrapped = !force && !ac_profiles && g.role == 'controller' &&
-	g.import_local_wifi == '1' && profile_untouched() && bootstrap_profile(radios);
-
-/* Nothing to sync: only a radio that a schedule rule left off comes back */
+/* No managed primary remains. Undo only settings still owned by ZMesh. */
 function no_profile() {
-	if (sched_undo()) {
+	let dirty = sched_undo();
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		if (release_wds(s))
+			dirty = true;
+	});
+	if (dirty) {
 		uci.commit('wireless');
 		reload_wifi();
 	}
 	exit(0);
 }
+
+if (length(radios) == 0)
+	no_profile();
+
+const bootstrapped = !force && !ac_profiles && g.role == 'controller' &&
+	g.import_local_wifi == '1' && profile_untouched() && bootstrap_profile(radios);
 
 let ssid = trim('' + (g.ssid || ''));
 if (length(ssid) == 0 && !ac_profiles)
@@ -1763,6 +1795,8 @@ function adopt_local_wifi() {
 if (!ac_profiles)
 	adopt_local_wifi();
 
+const wds_aps = {};
+
 /* Profile values and roaming options onto the user's AP @psec */
 function take_over(psec, want) {
 	const t_ssid = want.ssid, sec_cfg = want.sec;
@@ -1783,6 +1817,11 @@ function take_over(psec, want) {
 	set_if_diff(psec, 'rrm_beacon_report', r11k);
 	set_if_diff(psec, 'bss_transition', r11v);
 	set_if_diff(psec, 'wnm_sleep_mode', r11v);
+	if (wireless_backhaul) {
+		wds_aps[psec] = true;
+		for (let opt, val in WDS_OPTS)
+			set_dev(psec, opt, val);
+	}
 
 	if (r11r && sec_cfg.enc != 'none' && length(sec_cfg.key) >= 8) {
 		const is_sae = (sec_cfg.enc == 'sae' || sec_cfg.enc == 'sae-mixed');
@@ -1890,6 +1929,8 @@ for (let s in all_ifaces) {
 	const sn = s['.name'] || '';
 	if (extra_section(sn) && !keep_extra[sn]) {
 		uci.delete('wireless', sn);
+		changed = true;
+	} else if (!wds_aps[sn] && release_wds(s)) {
 		changed = true;
 	}
 }

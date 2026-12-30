@@ -119,5 +119,37 @@ check('wired ip', nodes['02:00:5e:00:53:60']?.ip, '192.0.2.80');
 check('wired not merged', nodes['02:00:5e:00:53:60']?.fttr_merged, null);
 check('no omci duplicate', rows.TSTA00000001 != null && !length(filter(topo.nodes, (n) => n.node_id == 'fttr-tsta00000001')), true);
 
+/* A remembered ONU may be offline while its agent is reachable over a new
+ * backhaul. Keep one node, without the old management address or blocked flag. */
+const seen = raw[2];
+function moved(kind, port, online, hops) {
+	const item = { ...seen, backhaul_type: kind, backhaul_port: port, online, hops };
+	const result = t.build_topology_nodes(uci, g, {}, [ item ], 'disabled', []);
+	check('one row for the agent on ' + port, length(result.nodes), 2);
+	return result.nodes[1];
+}
+const onu = by_sn.TSTA00000003;
+global.__fake_fttr = { running: true, onus: [ onu ] };
+check('online FTTR still wins', moved('wifi_4addr', 'phy1-ap0.sta1', true).backhaul_type, 'fttr');
+global.__fake_fttr.onus = [ { ...onu, online: false, state: 'OFFLINE', blocked: true } ];
+for (let c in [ [ 'wifi_4addr', 'phy1-ap0.sta1', 'wds' ], [ 'mwds', 'wds0', 'mwds' ],
+		[ 'wifi_ie', '', 'mwds' ], [ '80211s', 'mesh0', '80211s' ], [ 'wired', 'lan2', 'wired' ] ]) {
+	const node = moved(c[0], c[1], true);
+	check('active backhaul ' + c[0], node.backhaul_type, c[2]);
+	check('active port ' + c[0], node.backhaul_port, uc(c[1]));
+	check('no stale FTTR data ' + c[0], !node.fttr_merged && !node.blocked && !node.ip, true);
+}
+for (let port in [ 'fttr0', 'fttr0.4090', '' ])
+	check('no evidence of LAN failover ' + port, moved('wired', port, true).backhaul_type, 'fttr');
+check('offline agent still matches the ONU', moved('wifi_4addr', 'phy1-ap0.sta1', false).backhaul_type, 'fttr');
+
+/* Older status replies can have a port but no link type. */
+global.__fake_fttr = { running: true, onus: [] };
+for (let port in [ 'phy1-ap0.sta1', 'WDS1', 'APCli0', 'radio-wds0', 'br_wds0' ])
+	check('4addr fallback on ' + port, moved(null, port, true).backhaul_type, 'wds');
+check('explicit wired takes priority over a WDS port', moved('wired', 'phy1-ap0.sta1', true).backhaul_type, 'wired');
+check('the first hop is not proof of WDS on a second hop', moved(null, 'phy1-ap0.sta1', true, 2).backhaul_type, 'wired');
+check('mesh0 fallback', moved(null, 'mesh0', true).backhaul_type, '80211s');
+
 print(fails ? `FAILED ${fails}\n` : 'ALL OK\n');
 exit(fails ? 1 : 0);

@@ -162,10 +162,12 @@ struct zmesh_node_rcfg {
 
 /* More about a node than struct zmesh_node_ir has */
 struct zmesh_node_ext {
+	char     fdb_port[16]; /* controller bridge port; node.backhaul_port is on the agent */
 	uint32_t caps;         /* ZMESH_EXT_CAP_* it announced */
 	uint32_t policy;       /* intent_policy() of the last INTENT_DELTA, 0 = none */
 	bool     radio_state;  /* sends RADIO_STATE: no other frame describes its radios */
 	bool     down;         /* age_nodes() has seen it offline */
+	bool     backhaul_stale; /* last path is for display until the first new report */
 	bool     block_wait;   /* no Ack yet for the last MAC list sent */
 	uint8_t  block_miss;   /* MAC lists in a row without an Ack */
 	uint16_t block_mid;    /* its last request */
@@ -211,6 +213,7 @@ struct zmeshd_state {
 	uint64_t                   last_beacon_ms;
 	uint64_t                   last_topo_query_ms;
 	uint64_t                   last_tick_ms;
+	uint64_t                   last_fdb_bh_ms;
 	uint64_t                   pair_until_ms;
 	uint16_t                   mid_seq;
 	struct zmesh_cmdu_reasm    reasm[ZMESH_REASM_SLOTS];
@@ -338,6 +341,7 @@ struct zmeshd_state {
 	 * hostapd, no Renew; IPC and module poll entries only.
 	 */
 	bool                       mgmt_only;
+	uint8_t                    bh_policy; /* ZMESH_BH_MODE_*: survives st->bh wipe for EasyMesh WDS */
 	struct zmesh_wsc_backhaul  bh;	/* for the slaves, present: not wired only */
 
 	/* Enterprise AC v3.1 store, 6-domain reconciler scratch & off-stack poll buffers */
@@ -412,6 +416,7 @@ struct zmeshd_state {
 #define json_get_str zmeshd_priv_json_get_str
 #define load_json_config zmeshd_priv_load_json_config
 #define mark_node_unbound zmeshd_priv_mark_node_unbound
+#define node_begin_backhaul_session zmeshd_priv_node_begin_backhaul_session
 #define node_block_by_1905 zmeshd_priv_node_block_by_1905
 #define node_block_client zmeshd_priv_node_block_client
 #define node_blocks_clients zmeshd_priv_node_blocks_clients
@@ -512,6 +517,7 @@ ZMESHD_FUNC bool json_get_int(const char *json, const char *key, int *out);
 ZMESHD_FUNC bool json_get_str(const char *json, const char *key, char *out, size_t out_sz);
 ZMESHD_FUNC bool load_json_config(struct zmeshd_state *st, const char *conf_path);
 ZMESHD_FUNC void mark_node_unbound(struct zmeshd_state *st, const uint8_t al_mac[6]);
+ZMESHD_FUNC void node_begin_backhaul_session(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC bool node_blocks_clients(struct zmeshd_state *st, size_t idx);
 ZMESHD_FUNC bool node_has_11r(const struct zmeshd_state *st, const struct zmesh_node_ir *nd);
 ZMESHD_FUNC bool node_has_verified_radio_bssids(const struct zmesh_node_ir *nd);
