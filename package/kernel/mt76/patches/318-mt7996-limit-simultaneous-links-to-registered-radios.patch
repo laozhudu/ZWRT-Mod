@@ -1,0 +1,61 @@
+Subject: [PATCH] wifi: mt76: mt7996: limit simultaneous links to registered radios
+
+The AP and station templates describe three radios. MT7990 and
+MT7992 expose at most two. mac80211 copies the advertised field
+into the association request without adjusting its link count.
+
+After registering the PHYs, cap Max Simultaneous Links to the
+registered count minus one in a device-local copy. Leave all other
+capabilities intact and retain the static template on tri-band radios.
+
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1844,6 +1844,37 @@
+ 	spin_unlock_bh(&dev->mt76.lock);
+ }
+ 
++/* Max Simultaneous Links encodes the link count minus one. Keep the
++ * template shared only for devices that can use all three radios.
++ */
++static int mt7996_limit_mld_links(struct mt7996_dev *dev)
++{
++	struct wiphy *wiphy = mt76_hw(dev)->wiphy;
++	struct wiphy_iftype_ext_capab *capa;
++	const u16 mask = IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS;
++	unsigned int i;
++
++	if (wiphy->n_radio < 1 || wiphy->n_radio > MT7996_MAX_RADIOS)
++		return -EINVAL;
++	if (wiphy->n_radio == MT7996_MAX_RADIOS)
++		return 0;
++
++	capa = devm_kmemdup(dev->mt76.dev, iftypes_ext_capa,
++			    sizeof(iftypes_ext_capa), GFP_KERNEL);
++	if (!capa)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(iftypes_ext_capa); i++) {
++		u16 *ops = &capa[i].mld_capa_and_ops;
++
++		if (u16_get_bits(*ops, mask) >= wiphy->n_radio)
++			u16p_replace_bits(ops, wiphy->n_radio - 1, mask);
++	}
++	wiphy->iftype_ext_capab = capa;
++
++	return 0;
++}
++
+ int mt7996_register_device(struct mt7996_dev *dev)
+ {
+ 	struct ieee80211_hw *hw = mt76_hw(dev);
+@@ -1886,6 +1917,10 @@
+ 	if (ret)
+ 		goto stop_hw;
+ 
++	ret = mt7996_limit_mld_links(dev);
++	if (ret)
++		goto stop_hw;
++
+ 	ret = mt7996_npu_hw_init(dev);
+ 	if (ret)
+ 		goto stop_hw;
