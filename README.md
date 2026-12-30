@@ -19,7 +19,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 **12 月 30 日测试版**　[G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5/releases/tag/v2026.12.30-a104c1a9a0) 和 [G100P / G100S-17N3](https://github.com/vhu231/ZWRT-G100P-17N3/releases/tag/v2026.12.30-a104c1a9a0) 当前测试 `a104c1a9a0`，默认仍走有线回程。详见[无线回程测试记录](changelog/v2026.12.30-a104c1a9a0.md)。使用外接硬盘的用户升级前请先备份，注意[中文文件名兼容性](changelog/v2026.12.30-be86e0b9d7.md)。
 
 - **G7615AV5 和 G100P 的 Full 与 Lite** 在首次开机时使用不同的默认设置。Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent：G7615AV5 插光纤自动入网；接普通 LAN 口（网线回程）时，需要先在主光猫上打开配对窗口（见下文 Mesh 一节）。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
-- **F7005MV3 Lite** 保留光口管理、硬件转发、LuCI 和在线更新，移除 NAS、VPN 工具、SQM 和代理等应用。桥接端口、VLAN 和光口参数需按线路配置。首次切换版本类型请先备份配置和光口参数，使用同机型镜像手动升级并取消保留配置。一键刷机仍使用 Full。
+- **[F7005MV3 Lite 测试版](https://github.com/vhu231/ZWRT-F7005MV3/releases/tag/v2026.12.30-be86e0b9d7)**（15.33 MiB，未实机验证）保留光口管理、硬件转发、LuCI 和在线更新，移除 NAS、VPN 工具、SQM 和代理等应用。桥接端口、VLAN 和光口参数需按线路配置。首次切换版本类型请先备份配置和光口参数，使用同机型镜像手动升级并取消保留配置。仅适用于板名为 `zte,f7005mv3` 的移动版 `vid=5`。一键刷机仍使用正式版 Full。详见[验包和升级说明](https://github.com/vhu231/ZWRT-F7005MV3/blob/main/changelog/v2026.12.30-be86e0b9d7.md)。
 - G7615AV5 的发布固件不含 `cpufreq` / `luci-app-cpufreq`；各版本实际包含的软件包以 Release 附带的 `.manifest` 为准。
 - 各版附件以对应的 Release 为准。测试版可能另附诊断工具。过渡镜像、首次安装工具和救砖说明请按机型到对应仓库核对。
 
@@ -170,7 +170,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 ### PON 上联
 
-- **执行 OLT 的 OMCI 重启命令**：上一次会话没有正常结束时，部分 OLT（实测为华为）会在光猫进入 O5 后立刻要求它重启。以前只应答不执行，要等一分多钟才能上网；现在应答后自动重新注册一次光口，不重启整机，10 分钟内最多 3 次。GPON 这部分已合入上游 #427。EPON 的远程重启命令（CTC ResetONU，已合入上游 #451）也这样处理，次数合并计算，没有 EPON 线路可测；F7005MV3 的现有固件还不含 EPON 这一部分。
+- **执行 OLT 的 OMCI 重启命令**　上一次会话没有正常结束时，部分 OLT（实测为华为）会在光猫进入 O5 后立刻要求它重启。以前只应答不执行，要等一分多钟才能上网。现在应答后自动重新注册一次光口，不重启整机，10 分钟内最多 3 次。GPON 这部分已合入上游 #427。EPON 的远程重启命令（CTC ResetONU，已合入上游 #451）也这样处理，次数合并计算，没有 EPON 线路可测。F7005MV3 的 12 月 22 日正式版尚不含这项 EPON 改动。
 - PON 状态页说明不发光或卡在 O3 的可能原因；OLT 校时有范围限制；配置了自定义 PSK 时不再用全零 PSK 重试。
 
 ### 默认关闭的实验性接口
