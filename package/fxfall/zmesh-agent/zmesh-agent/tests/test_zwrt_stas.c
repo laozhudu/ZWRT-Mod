@@ -5,6 +5,7 @@
  * and wifi commands and the real uci on a config of its own.
  */
 #define ZWRT_WIFI_CMD "zt-wifi"
+#define ZWRT_NETWORK_CMD "zt-network"
 #include "../src/backends/backend_zwrt.c"
 
 #include <assert.h>
@@ -151,7 +152,8 @@ static const char g_fake_ubus[] =
 	"esac\n";
 static const char g_fake_uci[] =
 	"#!/bin/sh\n"
-	"[ \"$1\" = commit ] && [ -e $ZT/full ] && exit 1\n"
+	"[ \"$1\" = commit ] && { [ -e $ZT/full ] || [ -e $ZT/full.$2 ]; } && exit 1\n"
+	"[ \"$2\" = delete ] && [ \"$3\" = network.zmesh_vlan_30 ] && [ -e $ZT/no_delete ] && exit 1\n"
 	"PATH=${PATH#*:}\n"	/* not this one again */
 	"exec uci -c $ZT/etc/config -t $ZT/uci \"$@\"\n";
 static const char g_fake_wifi[] = "#!/bin/sh\necho x >> $ZT/reloads\n";
@@ -269,16 +271,22 @@ static size_t reloads(void)
 	return zlines("reloads");
 }
 
-static bool cfg_is(const char *sec, const char *opt, const char *want)
+static bool uci_is(const char *key, const char *want)
 {
-	char key[80], out[96];
-	char *av[] = { "uci", "-q", "get", key, NULL };
-	int rc;
+	char out[96];
+	char *av[] = { "uci", "-q", "get", (char *)key, NULL };
+	int rc = run_exec_capture(av, out, sizeof(out));
 
-	(void)snprintf(key, sizeof(key), "wireless.%s.%s", sec, opt);
-	rc = run_exec_capture(av, out, sizeof(out));
 	out[strcspn(out, "\n")] = '\0';
 	return want ? (rc == 0 && strcmp(out, want) == 0) : rc != 0;
+}
+
+static bool cfg_is(const char *sec, const char *opt, const char *want)
+{
+	char key[80];
+
+	(void)snprintf(key, sizeof(key), "wireless.%s.%s", sec, opt);
+	return uci_is(key, want);
 }
 
 /* The interfaces as ever and one more */
@@ -502,6 +510,146 @@ static void check_rebuilt_acl(void)
 	assert(cfg_is("zmesh_ac_r0_s1", "zmesh_acl", NULL));
 	assert(cfg_is("zmesh_ac_r0_s1", "key", "OnlyForIoT"));
 	printf("[PASS] new AC VAP takes the MAC list of its own radio\n");
+}
+
+static zmesh_err_t apply_vaps(const struct zmesh_ext_ac_vap_plan_msg *plan, bool sandbox)
+{
+	zmesh_err_t rc;
+
+	g_root_commands = !sandbox;
+	rc = zwrt_apply_ac_vap_plan(plan, NULL, 0U);
+	g_root_commands = true; /* Inspect both implementations through real uci. */
+	return rc;
+}
+
+static void check_vap_cleanup(bool sandbox)
+{
+	static const char *const faults[] = { "no_delete", "full.network", "full.wireless" };
+	static struct zmesh_ext_ac_vap_plan_msg initial = {
+		.tx_id = 601U, .vap_count = 7U,
+		.vaps = {
+			{ .slot_idx = 0U, .band_mask = 1U, .ssid = "Keep", .vlan_id = 20U },
+			{ .slot_idx = 1U, .band_mask = 1U, .ssid = "Old", .vlan_id = 30U },
+			{ .slot_idx = 2U, .band_mask = 1U, .ssid = "Shared", .vlan_id = 50U },
+			{ .slot_idx = 3U, .band_mask = 1U, .ssid = "Custom", .vlan_id = 60U },
+			{ .slot_idx = 4U, .band_mask = 1U, .ssid = "Alias", .vlan_id = 70U },
+			{ .slot_idx = 5U, .band_mask = 1U, .ssid = "Port", .vlan_id = 80U },
+			{ .slot_idx = 6U, .band_mask = 1U, .ssid = "Moved", .vlan_id = 90U }
+		}
+	};
+	static struct zmesh_ext_ac_vap_plan_msg next;
+	char path[160];
+	FILE *fp;
+	size_t i;
+
+	zput("etc/config/wireless",
+	     "config wifi-device 'radio0'\n\toption band '2g'\n"
+	     "config wifi-iface 'main'\n\toption mode 'ap'\n\toption device 'radio0'\n"
+	     "\toption network 'lan'\n\toption ssid 'Main'\n"
+	     "config wifi-iface 'zmesh_ac_r0_s7'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+	     "\toption network 'lan'\n\toption ssid 'Local'\n"
+	     "config wifi-iface 'zmesh_ac_user'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+	     "\tlist network 'lan'\n\toption ssid 'SharedLocal'\n");
+	/* The generated slots can follow the first 16 interfaces. */
+	(void)snprintf(path, sizeof(path), "%s/etc/config/wireless", g_zt);
+	fp = fopen(path, "a");
+	assert(fp);
+	for (i = 0U; i < 16U; ++i)
+		fprintf(fp, "config wifi-iface 'local%zu'\n\toption mode 'sta'\n", i);
+	assert(fclose(fp) == 0);
+	zput("etc/config/network",
+	     "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n"
+	     "config bridge-vlan 'zmesh_pvbv_20'\n\toption vlan '20'\n"
+	     "config interface 'zmesh_vlan_99'\n\toption proto 'static'\n"
+	     "config bridge-vlan 'zmesh_vapbv_99'\n\toption vlan '99'\n");
+	(void)snprintf(g_uplink_if, sizeof(g_uplink_if), "lan1");
+	(void)zlines("net_reload");
+	assert(apply_vaps(&initial, sandbox) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(initial.tx_id, NULL, 0U) == ZMESH_OK);
+	assert(uci_is("network.zmesh_vapbv_20.ports", "lan1:t"));
+	assert(uci_is("network.zmesh_vlan_30.device", "br-lan.30"));
+	assert(system("uci set network.custom=interface && uci set 'network.custom.ifname=lan3 br-lan.70 lan4' && "
+		      "uci set network.localbridge=device && uci add_list network.localbridge.ports=br-lan.80:t && "
+		      "uci delete network.zmesh_vapbv_90.ports && uci add_list network.zmesh_vapbv_90.ports=lan2:t && "
+		      "uci set network.zmesh_vlan_60.metric=77 && uci commit network && "
+		      "uci add_list wireless.zmesh_ac_user.network=zmesh_vlan_50 && uci commit wireless") == 0);
+	assert(zlines("net_reload") == (sandbox ? 0U : 1U));
+
+	next = initial;
+	next.vap_count = 2U;
+	next.tx_id++;
+	next.vaps[1].slot_idx = 7U; /* Name collisions must not claim an unmarked AP or VLAN. */
+	assert(apply_vaps(&next, sandbox) == ZMESH_ERR_EXIST);
+	next.vaps[1].slot_idx = 1U;
+	next.vaps[1].vlan_id = 99U;
+	assert(apply_vaps(&next, sandbox) == ZMESH_ERR_EXIST);
+	next.vaps[1].vlan_id = 40U;
+	if (!sandbox) {
+		assert(system("uci set network.lan.metric=11") == 0);
+		assert(apply_vaps(&next, false) == ZMESH_ERR_NOT_READY);
+		assert(uci_is("network.lan.metric", "11") && system("uci revert network") == 0);
+		for (i = 0U; i < sizeof(faults) / sizeof(faults[0]); ++i) {
+			zput(faults[i], "");
+			assert(apply_vaps(&next, false) == ZMESH_ERR_IO);
+			(void)zlines(faults[i]);
+			assert(ac_clean_uci("network") && ac_clean_uci("wireless"));
+			assert(zwrt_rollback(next.tx_id, NULL, 0U) == ZMESH_ERR_NOENT);
+			assert(cfg_is("zmesh_ac_r0_s1", "network", "zmesh_vlan_30"));
+			assert(uci_is("network.zmesh_vlan_30.device", "br-lan.30"));
+			assert(uci_is("network.zmesh_vapbv_30.ports", "lan1:t"));
+			assert(uci_is("network.zmesh_vlan_40", NULL) && uci_is("network.zmesh_vapbv_40", NULL));
+			assert(zlines("net_reload") == 0U);
+		}
+	}
+
+	assert(apply_vaps(&next, sandbox) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(next.tx_id++, NULL, 0U) == ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r0_s1", "network", "zmesh_vlan_40"));
+	assert(uci_is("network.zmesh_vlan_30", NULL) && uci_is("network.zmesh_vapbv_30", NULL));
+	assert(uci_is("network.zmesh_vlan_20.device", "br-lan.20") && uci_is("network.zmesh_vapbv_20.ports", "lan1:t"));
+	assert(uci_is("network.zmesh_vlan_40.device", "br-lan.40") && uci_is("network.zmesh_vapbv_40.ports", "lan1:t"));
+	assert(zlines("net_reload") == (sandbox ? 0U : 1U));
+	assert(apply_vaps(&next, sandbox) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(next.tx_id++, NULL, 0U) == ZMESH_OK);
+	assert(uci_is("network.zmesh_vapbv_20.ports", "lan1:t") && zlines("net_reload") == 0U);
+
+	next.vap_count = 0U;
+	assert(apply_vaps(&next, sandbox) == ZMESH_OK);
+	assert(uci_is("network.zmesh_vlan_20", NULL) && cfg_is("zmesh_ac_r0_s0", "ssid", NULL));
+	g_root_commands = !sandbox;
+	if (!sandbox) {
+		/* A failed network restore must keep its backup available. */
+		(void)snprintf(path, sizeof(path), "%s/etc/config/network", g_zt);
+		assert(unlink(path) == 0 && mkdir(path, 0700) == 0);
+		assert(zwrt_rollback(next.tx_id, NULL, 0U) == ZMESH_ERR_IO);
+		assert(cfg_is("zmesh_ac_r0_s1", "network", "zmesh_vlan_40") && rmdir(path) == 0);
+	}
+	assert(zwrt_rollback(next.tx_id++, NULL, 0U) == ZMESH_OK);
+	g_root_commands = true;
+	assert(uci_is("network.zmesh_vlan_20.device", "br-lan.20") && uci_is("network.zmesh_vapbv_40.vlan", "40"));
+	assert(cfg_is("zmesh_ac_r0_s1", "network", "zmesh_vlan_40"));
+	assert(zlines("net_reload") == (sandbox ? 0U : 2U));
+
+	assert(apply_vaps(&next, sandbox) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(next.tx_id, NULL, 0U) == ZMESH_OK);
+	assert(uci_is("network.zmesh_vlan_20", NULL) && uci_is("network.zmesh_vapbv_20", NULL));
+	assert(uci_is("network.zmesh_vlan_40", NULL) && uci_is("network.zmesh_vapbv_40", NULL));
+	assert(cfg_is("zmesh_ac_r0_s0", "ssid", NULL) && cfg_is("zmesh_ac_r0_s1", "ssid", NULL));
+	assert(cfg_is("main", "ssid", "Main") && cfg_is("zmesh_ac_r0_s7", "ssid", "Local"));
+	assert(cfg_is("zmesh_ac_user", "ssid", "SharedLocal") && cfg_is("local15", "mode", "sta"));
+	assert(uci_is("network.zmesh_vlan_50.device", "br-lan.50") && uci_is("network.zmesh_vapbv_50.vlan", "50"));
+	assert(uci_is("network.zmesh_vlan_60.metric", "77") && uci_is("network.zmesh_vapbv_60.vlan", "60"));
+	assert(uci_is("network.zmesh_vlan_70.device", "br-lan.70") && uci_is("network.zmesh_vapbv_70.vlan", "70"));
+	assert(uci_is("network.zmesh_vlan_80.device", "br-lan.80") && uci_is("network.zmesh_vapbv_80.vlan", "80"));
+	assert(uci_is("network.zmesh_vlan_90.device", "br-lan.90") && uci_is("network.zmesh_vapbv_90.ports", "lan2:t"));
+	assert(uci_is("network.zmesh_vlan_99.proto", "static") && uci_is("network.zmesh_vapbv_99.vlan", "99"));
+	assert(uci_is("network.zmesh_pvbv_20.vlan", "20") && uci_is("network.lan.proto", "static"));
+	assert(zlines("net_reload") == (sandbox ? 0U : 1U));
+	next.tx_id++;
+	assert(apply_vaps(&next, sandbox) == ZMESH_OK);
+	assert(uci_is("network.zmesh_vlan_50.device", "br-lan.50") && zlines("net_reload") == 0U);
+	g_uplink_if[0] = '\0';
+	printf("[PASS] AC plan removes only obsolete owned VLANs and rolls back (%s)\n", sandbox ? "sandbox" : "uci");
 }
 
 static void check_settings(void)
@@ -963,6 +1111,7 @@ static void check_fakes(const char *dir)
 	zput("bin/ubus", g_fake_ubus);
 	zput("bin/uci", g_fake_uci);
 	zput("bin/zt-wifi", g_fake_wifi);
+	zput("bin/zt-network", "#!/bin/sh\necho x >> $ZT/net_reload\n");
 	put_pretty("status", g_status);
 	zput("iwdev", g_iwdev);
 	zput("channels", g_channels);
@@ -985,6 +1134,8 @@ static void check_fakes(const char *dir)
 	check_live();
 	if (system("uci -q show wireless >/dev/null") == 0) {
 		check_settings();
+		check_vap_cleanup(false);
+		check_vap_cleanup(true);
 		check_acl();
 		check_waiting();
 		check_dual_5g();
