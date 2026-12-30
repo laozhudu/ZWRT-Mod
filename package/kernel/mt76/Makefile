@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
@@ -543,6 +543,21 @@ endef
 define Package/kmod-mt76/install
 	true
 endef
+
+ifdef CONFIG_TARGET_zte
+define KernelPackage/mt76-core/install
+	$(INSTALL_DIR) $(1)/lib/preinit
+	$(INSTALL_DATA) ./files/83_mt76_wed $(1)/lib/preinit/
+endef
+
+define KernelPackage/mt7915e/conffiles
+/etc/modules.d/mt7915e
+endef
+
+define KernelPackage/mt7996e/conffiles
+/etc/modules.d/mt7996e
+endef
+endif
 
 define KernelPackage/mt76x0-common/install
 	$(INSTALL_DIR) $(1)/lib/firmware/mediatek

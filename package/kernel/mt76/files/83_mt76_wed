@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# 80_mount_root has restored the configuration. Both radios are probed
+# from modules.d by /etc/init.d/boot, before uci-defaults runs.
+mt76_migrate_wed_option() {
+	local mod="$1" file="$2/modules.d/$1" owner="$2/zmesh-woe-off.$1"
+	local plan line option tmp
+
+	[ -f "$file" ] && [ ! -L "$file" ] || return 0
+	plan=$(awk -v mod="$mod" '
+		$1 == mod {
+			for (i = 2; i <= NF && $i !~ /^#/; i++) {
+				if ($i ~ /^wed_enable(=|$)/)
+					have = 1
+				if ($i ~ /^zte_woe_en=/) {
+					count++
+					line = NR
+					old = tolower($i)
+				}
+			}
+		}
+		END {
+			if (!count) exit
+			if (count != 1) exit 1
+			if (have) print line, "keep"
+			else if (old ~ /^zte_woe_en=(0|n|no|off|false)$/) print line, "N"
+			else if (old ~ /^zte_woe_en=(1|y|yes|on|true)$/) print line, "Y"
+			else exit 1
+		}' "$file") || return 1
+	[ -n "$plan" ] || return 0
+
+	line="${plan% *}"
+	option="${plan#* }"
+	[ "$option" = keep ] && option='' || option=" wed_enable=$option"
+	tmp=$(mktemp "$2/modules.d/.mt76-wed.XXXXXX") || return 1
+	if ! cp -p "$file" "$tmp" ||
+	   ! sed "${line}s/[[:blank:]][[:blank:]]*zte_woe_en=[^[:space:]]*/$option/" "$file" > "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+
+	# An explicit wed_enable belongs to the user. Never let an old LuCI
+	# marker authorize changing it. Leave unrelated markers alone.
+	if [ -z "$option" ] && [ -f "$owner" ] && [ ! -L "$owner" ] &&
+	   printf 'luci-app-zmesh wrote zte_woe_en=0 in /etc/modules.d/%s\n' "$mod" | cmp -s - "$owner"; then
+		rm -f "$owner" || { rm -f "$tmp"; return 1; }
+	fi
+	mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+}
+
+mt76_migrate_wed() {
+	local mod
+	for mod in mt7915e mt7996e; do
+		mt76_migrate_wed_option "$mod" /etc ||
+			echo "mt76: could not migrate /etc/modules.d/$mod; check wed_enable" >&2
+	done
+}
+
+[ "$INITRAMFS" = 1 ] || boot_hook_add preinit_main mt76_migrate_wed
