@@ -3755,9 +3755,18 @@ static bool ac_vap_on_radio(const struct zmesh_wire_ac_vap *vp, size_t r, size_t
 {
 	uint8_t mask = vp->band_mask;
 
-	if ((mask & 0x04U) != 0U)
-		mask |= 0x02U;
-	return radio_matches_band_mask(g_radios[r].uci_name, n_rad, mask);
+	/* AC uses four band bits. Its 5G bit covers both radios, while
+	 * 5G High alone selects only the high radio. WSC uses bit 2 for 6G. */
+	if (r >= n_rad)
+		return false;
+	if (mask == 0U)
+		return true;
+	if (g_radios[r].band == 2U)
+		return (mask & ZMESH_SUBBAND_6G) != 0U;
+	if (g_radios[r].band == 1U)
+		return (mask & ZMESH_SUBBAND_5GL) != 0U ||
+		       ((mask & ZMESH_SUBBAND_5GH) != 0U && radio_subband(r) != 0U);
+	return (mask & ZMESH_SUBBAND_2G) != 0U;
 }
 
 static __attribute__((noinline)) zmesh_err_t
