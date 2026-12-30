@@ -536,12 +536,18 @@ function sched_undo() {
 	return length(devs) > 0;
 }
 
+/* UCI returns fresh arrays for list options. Compare their contents in order. */
+function same_ap_value(a, b) {
+	return a === b || (type(a) == 'array' && type(b) == 'array' &&
+		sprintf('%J', a) === sprintf('%J', b));
+}
+
 /* Leave a later manual change alone, even when the AP changes owners. */
 function restore_saved(s, opt) {
 	const sn = s['.name'], orig = s[`zmesh_orig_${opt}`], wrote = s[`zmesh_set_${opt}`];
 	if (orig == null)
 		return false;
-	if (wrote == null || '' + (s[opt] ?? ZMESH_UNSET) == '' + wrote) {
+	if (wrote == null || same_ap_value(s[opt] ?? ZMESH_UNSET, wrote)) {
 		if (orig == ZMESH_UNSET)
 			uci.delete('wireless', sn, opt);
 		else
@@ -563,6 +569,17 @@ function release_options(s, opts) {
 		}
 	}
 	return dirty;
+}
+
+/* An AC primary can carry its own FT peers and MAC filter. Return the
+ * saved options before the agent or simple Wi-Fi takes ownership. */
+function release_ac_options(s) {
+	if (s.zmesh_set_ac_ap == null)
+		return false;
+	release_options(s, [ 'ieee80211r', 'mobility_domain', 'ft_over_ds',
+		'ft_psk_generate_local', 'r0kh', 'r1kh', 'macfilter', 'maclist' ]);
+	uci.delete('wireless', s['.name'], 'zmesh_set_ac_ap');
+	return true;
 }
 
 /*
@@ -594,8 +611,10 @@ function restore_wireless(with_markers) {
 			dirty = true;
 		}
 		if (!with_markers) {
-			if (agent_owned && s['.type'] == 'wifi-iface' && release_options(s, CTRL_AP_OPTS))
-				dirty = true;
+			if (agent_owned && s['.type'] == 'wifi-iface') {
+				dirty = release_options(s, CTRL_AP_OPTS) || dirty;
+				dirty = release_ac_options(s) || dirty;
+			}
 			continue;
 		}
 		for (let k, v in s) {
@@ -715,8 +734,11 @@ if (agent_owned) {
 		const sn = s['.name'] || '';
 		if (extra_section(sn) || (ac_section(sn) && s.zmesh_managed != '1'))
 			push(left, s['.name']);
-		else if (release_options(s, own_section(s) ? keys(WDS_OPTS) : CTRL_AP_OPTS))
-			undone = true;
+		else {
+			undone = release_options(s, own_section(s) ? keys(WDS_OPTS) : CTRL_AP_OPTS) || undone;
+			if (!own_section(s))
+				undone = release_ac_options(s) || undone;
+		}
 	});
 	for (let sn in left)
 		uci.delete('wireless', sn);
@@ -1001,6 +1023,8 @@ function no_profile() {
 	uci.foreach('wireless', 'wifi-iface', (s) => {
 		if (release_options(s, ac_profiles || own_section(s) ? keys(WDS_OPTS) : CTRL_AP_OPTS))
 			dirty = true;
+		if (!ac_profiles && !own_section(s))
+			dirty = release_ac_options(s) || dirty;
 	});
 	if (dirty) {
 		uci.commit('wireless');
@@ -1815,8 +1839,12 @@ function adopt_local_wifi() {
 	}
 }
 
-if (!ac_profiles)
+if (!ac_profiles) {
 	adopt_local_wifi();
+	for (let s in all_ifaces)
+		if (!own_section(s) && release_ac_options(s))
+			changed = true;
+}
 
 const wds_aps = {}, ft_sae_aps = {};
 
@@ -1987,10 +2015,6 @@ for (let s in all_ifaces) {
 	}
 	/* An AC plan may already have taken over the primary AP. */
 	const ac_ap = ac_profiles && s.zmesh_set_ac_ap != null;
-	if (!ac_profiles && s.zmesh_set_ac_ap != null) {
-		uci.delete('wireless', sn, 'zmesh_set_ac_ap');
-		marked = true;
-	}
 	if (!wds_aps[sn] && release_options(s, ac_ap ? [ 'multi_ap', 'wps_pushbutton' ] : keys(WDS_OPTS)))
 		changed = true;
 	/* AC, including its automatic FT transitions, owns the primary with profiles. */

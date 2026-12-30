@@ -569,6 +569,12 @@ function derive_ft_nasid(sec, dev_mac) {
 	return substr(clean_sec, 0, 48);
 }
 
+/* UCI returns fresh arrays for list options. Compare their contents in order. */
+function same_ap_value(a, b) {
+	return a === b || (type(a) == 'array' && type(b) == 'array' &&
+		sprintf('%J', a) === sprintf('%J', b));
+}
+
 /* Share ownership with sync-local-wifi. Only an existing LAN AP needs
  * saving; zmesh_ac_* sections are recreated on every apply. */
 const ZMESH_UNSET = '__unset__';
@@ -591,7 +597,7 @@ function restore_ap_options(sec, opts) {
 		const orig = `zmesh_orig_${opt}`, last = `zmesh_set_${opt}`;
 		const saved = ctx.get('wireless', sec, orig);
 		const wrote = ctx.get('wireless', sec, last);
-		if (saved != null && (wrote == null || (ctx.get('wireless', sec, opt) ?? ZMESH_UNSET) === wrote)) {
+		if (saved != null && (wrote == null || same_ap_value(ctx.get('wireless', sec, opt) ?? ZMESH_UNSET, wrote))) {
 			if (saved === ZMESH_UNSET)
 				ctx.delete('wireless', sec, opt);
 			else
@@ -606,13 +612,13 @@ function restore_ap_options(sec, opts) {
  * Keep later edits, and release a primary even when the AC plan is empty. */
 const AP_OPTS = [ 'ssid', 'key', 'encryption', 'hidden', 'wds', 'disabled', 'isolate',
 	'ieee80211w', 'ieee80211k', 'bss_transition', 'ieee80211r', 'mobility_domain',
-	'ft_over_ds', 'ft_psk_generate_local' ];
+	'ft_over_ds', 'ft_psk_generate_local', 'r0kh', 'r1kh', 'macfilter', 'maclist' ];
 function remember_primary(sec) {
 	for (let opt in AP_OPTS) {
 		const orig = `zmesh_orig_${opt}`, last = `zmesh_set_${opt}`;
 		const cur = ctx.get('wireless', sec, opt) ?? '__unset__';
 		const wrote = ctx.get('wireless', sec, last);
-		if (ctx.get('wireless', sec, orig) == null || (wrote != null && cur !== wrote))
+		if (ctx.get('wireless', sec, orig) == null || (wrote != null && !same_ap_value(cur, wrote)))
 			ctx.set('wireless', sec, orig, cur);
 	}
 	delete release_ap[sec];
