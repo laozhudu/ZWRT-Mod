@@ -128,6 +128,36 @@ config prerelease 1 repo vhu231/ZWRT-Mod
 device zte,g7615av5 'ZTE ZXHN G7615AV5' lite
 expect "current v2026.01.03-1000-cccccccccc-ci2 $P-g7615av5-lite-squashfs-sysupgrade.bin"
 
+# One release can contain both G100 and G100S, and both F7615TV3 layouts.
+# The manual filter is a substring, so include the token after the model
+# when a shorter name is a prefix of another one.
+mixed=v2026.01.03-1000-cccccccccc-ci3
+g100=zwrt-zte-zx279132-zte_g100-squashfs-sysupgrade.bin
+g100s=${P}_g100s-17n3-squashfs-sysupgrade.bin
+two=${P}_f7615tv3-squashfs-sysupgrade.bin
+four=${P}_f7615tv3-4m-squashfs-sysupgrade.bin
+check_variant() {
+	device "zte,$1" "$2" full
+	config prerelease 1 repo vhu231/ZWRT-Mod
+	expect "current $mixed $3"
+	config prerelease 1 repo vhu231/ZWRT-Mod device_match "zte_$1-squashfs"
+	expect "current $mixed $3"
+}
+running r1+2-eeeeeeeeee "$(t '2026-01-03 02:00:31')"
+for order in "$g100 $g100s $two $four" "$four $two $g100s $g100"; do
+	echo "[$(rel "$mixed" true 2026-01-03T04:00:00Z $order)]" > "$T/data/ZWRT-Mod.json"
+	check_variant g100 'ZTE ZXHN G100' "$g100"
+	check_variant g100s-17n3 'ZTE ZXEN G100S/G100P-17N3 (512M)' "$g100s"
+	check_variant f7615tv3 'ZTE ZXHN F7615TV3' "$two"
+	check_variant f7615tv3-4m 'ZTE ZXHN F7615TV3 (4M layout)' "$four"
+done
+echo "[$(rel "$mixed" true 2026-01-03T04:00:00Z "$g100s" "$four")]" > "$T/data/ZWRT-Mod.json"
+config prerelease 1 repo vhu231/ZWRT-Mod
+device zte,g100 'ZTE ZXHN G100'
+expect "unchecked - -"
+device zte,f7615tv3 'ZTE ZXHN F7615TV3'
+expect "unchecked - -"
+
 # F7005MV3 has no Mesh package. Use the immutable edition in the image,
 # even after restoring an unrelated zmesh configuration.
 F=zwrt-f7005mv3
