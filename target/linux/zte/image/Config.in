@@ -18,6 +18,23 @@ config KERNEL_DEVTMPFS
 config KERNEL_DEVTMPFS_MOUNT
 	default y
 
+config ZWRT_MOD_G100P_NNP_TEST
+	bool "Build a G100P-17N3 512 MiB NNP test sysupgrade image"
+	depends on TARGET_zte_zx279133_DEVICE_zte_g100s-17n3 && !TARGET_MULTI_PROFILE
+	default n
+	help
+	  Only for the 464 MiB single-system UBI layout on 512 MiB NAND.
+	  Keep this off for RAM-only builds. The image cannot perform the
+	  initial migration and there is no fallback slot.
+
+config ZTE_F7005MV3_LITE
+	bool "Allow omitting SQM and WireGuard tools on F7005MV3"
+	depends on TARGET_zte_zx279133_DEVICE_zte_f7005mv3 && !TARGET_MULTI_PROFILE
+	default n
+	help
+	  Let the Lite recipe deselect the SQM and WireGuard userspace
+	  packages. Keep kmod-wireguard and all PON and upgrade dependencies.
+
 config ZTE_ZX279133_PLATFORM_COMMON
 	bool
 	depends on TARGET_zte
@@ -55,13 +72,13 @@ config ZTE_ZX279133_PLATFORM_COMMON
 	select PACKAGE_6rd
 	select PACKAGE_gre
 	select PACKAGE_xfrm
-	select PACKAGE_wireguard-tools
+	select PACKAGE_wireguard-tools if !ZTE_F7005MV3_LITE
 	select PACKAGE_zx-sec-ctl
 	select PACKAGE_kmod-tls
 	select PACKAGE_libopenssl-devcrypto if PACKAGE_libopenssl && !OPENSSL_ENGINE_BUILTIN
 	select PACKAGE_luci-proto-ipv6 if PACKAGE_luci-mod-admin-full
 	select PACKAGE_luci-proto-gre if PACKAGE_luci-mod-admin-full
-	select PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full
+	select PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full && !ZTE_F7005MV3_LITE
 	select PACKAGE_luci-proto-xfrm if PACKAGE_luci-mod-admin-full
 
 config ZTE_ZX279133_ROUTER_DSA_DEPS
@@ -89,7 +106,7 @@ config ZTE_ZX279133_ROUTER_UBI_DEPS
 config ZTE_ZX279133_ROUTER_SQM_DEPS
 	bool
 	depends on TARGET_zte
-	default y if DEFAULT_npu-qos
+	default y if DEFAULT_npu-qos && !ZTE_F7005MV3_LITE
 	select PACKAGE_npu-qos
 	select PACKAGE_sqm-npu-policy
 	select PACKAGE_luci-app-zte-sqm if PACKAGE_luci-mod-admin-full

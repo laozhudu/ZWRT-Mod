@@ -357,10 +357,9 @@
 			compatible = "mediatek,mt76";
 			reg = <0x0000 0 0 0 0>;
 			/*
-			 * Staged in preinit by zte-wlan-caldata
-			 * (/lib/preinit/86_zte_wlan_caldata) from read-only JFFS2
-			 * "wlan" /caldata[0:7680]; placeholder MACs are derived
-			 * from the /paramtag factory MAC. Falls back to
+			 * Staged by zte-wlan-caldata in preinit and on demand from
+			 * read-only JFFS2 "wlan" /caldata[0:7680], with the radio
+			 * MACs from /paramtag tags 0x0101 and 0x0102. Falls back to
 			 * mt7990_eeprom_2i5i.bin if that fails.
 			 */
 			mediatek,eeprom-file = "mediatek/mt7996/g100s-17n3-eeprom.bin";
@@ -398,6 +397,10 @@
 		 * UX3326 of G7615AV5 (1344 B bob_ux3326.bin). Read by zte-fttrd.
 		 */
 		zte,fttr-bob = "ux3326s";
+#ifndef G100_FLASH_256M
+		/* 512 MiB FTTR variant also accepts symmetric GPON slaves. */
+		zte,miniolt-pontype = "1";
+#endif
 		/*
 		 * Board pins: GPIO3 and GPIO4 are outputs driven high. The stock
 		 * table (chip201_gpio_tbl) sits in the encrypted stock kernel; a
@@ -544,7 +547,7 @@
 				read-only;
 			};
 
-			partition@300000 {
+			g100s_env_part: partition@300000 {
 				label = "u-boot-env";
 				reg = <0x00300000 0x00080000>;
 				read-only;

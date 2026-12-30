@@ -236,6 +236,23 @@
 	};
 };
 
+/* AV5 boost is opt-in. Keep the board at its regular OPPs by default. */
+&cpu_opp_table {
+	/delete-node/ opp-1400000000;
+
+	opp-1100000000 {
+		turbo-mode;
+	};
+
+	opp-1200000000 {
+		turbo-mode;
+	};
+
+	opp-1300000000 {
+		turbo-mode;
+	};
+};
+
 /*
  * OEM S45BSP_power_and_driver_cap (vid=104):
  *  - 0x10e2006c = 0x228a2890: PON TX burst-enable (p2-2) pad drive/bias
@@ -279,6 +296,10 @@
 		#gpio-cells = <2>;
 		zte,fttr-i2c = <&fttr_i2c>;
 		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
+#ifndef G7615AV5_NOWIFI
+		/* Hold the two AV5 3.3 V control outputs low on the ZX279201. */
+		zte,gpio-init = <0x00030003 0x00000000>;
+#endif
 
 		ports {
 			#address-cells = <1>;
@@ -518,3 +539,15 @@
 	memory-region = <&woe_ddr_reserved>;
 	status = "okay";
 };
+
+#ifndef G7615AV5_NOWIFI
+/* Keep the 5 GHz antenna switch at the AV5 boot level. */
+&gpio3 {
+	ant-sw-5g-hog {
+		gpio-hog;
+		gpios = <7 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "ant-sw-5g";
+	};
+};
+#endif

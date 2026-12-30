@@ -11,8 +11,9 @@
 #  - MediaTek MT7993 Wi-Fi 7 (mt7996e), caldata from JFFS2 "wlan".
 #
 # The device name, DT compatible, compat version 2.0, SUPPORTED_DEVICES and
-# the flash layout match the Heroicus ZWRT-G100S-17N3 464 MiB builds, so the
-# two firmwares can sysupgrade to each other (use -n across them).
+# the flash layout match the Heroicus ZWRT-G100S-17N3 464 MiB builds.
+# This firmware never writes the U-Boot env or re-arms a rescue bootcmd.
+# Keep the default RAM-only build until the NNP path is validated.
 # U-Boot reads 0xf00000 bytes of the kernel partition: KERNEL_SIZE 15360k
 # leaves 1 MiB (4 PEBs) for bad blocks.
 
@@ -32,13 +33,18 @@ define Device/zte_g100s-17n3
 	kmod-zte-nnp-wed \
 	zte-nnp-wed-diag \
 	zte-wlan-caldata \
+	uboot-envtools \
 	wpad-openssl \
 	iw \
 	iwinfo \
 	zte-fttrd \
 	luci-app-zte-fttr \
-	$(ZTE_WIFI_MESH_PACKAGES)
-  IMAGES :=
+	zmesh-agent \
+	zmesh-backhaul \
+	zmeshd \
+	zmesh-ctl \
+	luci-app-zmesh
+  IMAGES := $(if $(filter y,$(CONFIG_ZWRT_MOD_G100P_NNP_TEST)),sysupgrade.bin)
   SUPPORTED_DEVICES := zte,g100s-17n3 zte,zxen-g100s-17n3
 endef
 TARGET_DEVICES += zte_g100s-17n3
