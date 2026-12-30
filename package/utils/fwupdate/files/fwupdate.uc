@@ -105,9 +105,12 @@ function model_matches(name, keys, strict) {
 	return false;
 }
 
-// Full or Lite. The settings can come from the other edition, so the overlay that
-// selects it for zmesh is read from the image first.
-function edition() {
+// Prefer the read-only image to settings restored from another edition.
+function edition(board) {
+	// F7005MV3 has no Mesh. Its original Full images have no marker.
+	if (board == 'zte_f7005mv3')
+		return read_first_line('/rom/etc/zwrt-edition') == 'lite' ? 'lite' : 'full';
+
 	for (let file in [ '80-zwrt-zmesh-edition', '91-zmesh-edition' ]) {
 		let m = match(fs.readfile('/rom/etc/uci-defaults/' + file) || '', /edition='(full|lite)'/);
 
@@ -120,8 +123,9 @@ function edition() {
 
 function device_model(cfg) {
 	let board = read_first_line('/tmp/sysinfo/board_name');
-	let own = DEVICE_REPOS[normalize_model(board)];
-	let common = { repo: own?.repo ?? SOURCE_REPO, edition: edition() };
+	let id = normalize_model(board);
+	let own = DEVICE_REPOS[id];
+	let common = { repo: own?.repo ?? SOURCE_REPO, edition: edition(id), has_editions: own != null };
 
 	if (cfg.device_match) {
 		let key = normalize_model(cfg.device_match);
@@ -201,9 +205,14 @@ function image_fits(name, dev) {
 
 	let ed = match(normalize_model(name), /_(full|lite)_(squashfs|sysupgrade|r[0-9]+)(_|$)/)?.[1];
 
-	// Other repositories may have no editions, or use the word for a model
-	if (name_revision(name))
+	// A custom model keyword must not override the image's edition. On our
+	// boards an unmarked image is Full, also for names with a revision.
+	if (name_revision(name)) {
+		if (dev.has_editions)
+			return (ed ?? 'full') == dev.edition;
+		// Other boards can use the word as part of their model name.
 		return dev.source == 'manual' || !ed || ed == dev.edition;
+	}
 
 	return match(name, /-sysupgrade(-v[0-9.]+-[0-9a-f]+)?\.bin$/) != null && (ed ?? 'full') == dev.edition;
 }

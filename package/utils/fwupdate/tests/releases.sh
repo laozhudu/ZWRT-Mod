@@ -28,6 +28,7 @@ chmod +x "$T/bin/curl"
 export PATH="$T/bin:$PATH"
 
 sed -e "s#'/tmp/fwupdate'#'$T/state'#" -e "s#/tmp/sysinfo/#$T/sysinfo/#" \
+	-e "s#'/rom/etc/zwrt-edition'#'$T/rom/zwrt-edition'#" \
 	-e "s#'/rom/etc/uci-defaults/'#'$T/rom/'#" -e "s#uci.cursor()#uci.cursor('$T/config')#" \
 	-e "s#'/etc/openwrt_release'#'$T/openwrt_release'#" -e "s#'/usr/lib/os-release'#'$T/os-release'#" \
 	"$here/../files/fwupdate.uc" > "$T/fwupdate.uc"
@@ -126,6 +127,41 @@ expect "current v2026.01.03-1000-cccccccccc-ci2 $P-zxslc-sr1010-squashfs-sysupgr
 config prerelease 1 repo vhu231/ZWRT-Mod
 device zte,g7615av5 'ZTE ZXHN G7615AV5' lite
 expect "current v2026.01.03-1000-cccccccccc-ci2 $P-g7615av5-lite-squashfs-sysupgrade.bin"
+
+# F7005MV3 has no Mesh package. Use the immutable edition in the image,
+# even after restoring an unrelated zmesh configuration.
+F=zwrt-f7005mv3
+echo "[$(rel $N false 2026-01-03T10:00:00Z $F-full-squashfs-sysupgrade-$N.bin $F-lite-squashfs-sysupgrade-$N.bin)]" > "$T/data/ZWRT-F7005MV3.json"
+echo 'cccccccccc 2026-01-03T02:00:00Z' > "$T/data/commits"
+device zte,f7005mv3 'ZTE ZXHN F7005MV3'; config
+running r1+1-aaaaaaaaaa "$(t '2026-01-02 02:00:00')"
+expect "available $N $F-full-squashfs-sysupgrade-$N.bin"
+echo lite > "$T/rom/zwrt-edition"; config
+expect "available $N $F-lite-squashfs-sysupgrade-$N.bin"
+printf "config zmesh 'global'\n\toption edition 'lite'\n" > "$T/config/zmesh"
+rm "$T/rom/zwrt-edition"; config
+expect "available $N $F-full-squashfs-sysupgrade-$N.bin"
+rm "$T/config/zmesh"
+echo "[$(rel $N false 2026-01-03T10:00:00Z ${P}_f7005mv3-squashfs-sysupgrade.bin ${P}_f7005mv3-lite-squashfs-sysupgrade.bin)]" > "$T/data/ZWRT-Mod.json"
+echo lite > "$T/rom/zwrt-edition"; config repo vhu231/ZWRT-Mod
+expect "available $N ${P}_f7005mv3-lite-squashfs-sysupgrade.bin"
+echo full > "$T/rom/zwrt-edition"; config repo vhu231/ZWRT-Mod
+expect "available $N ${P}_f7005mv3-squashfs-sysupgrade.bin"
+
+# On boards with Full and Lite editions a model keyword cannot change the
+# edition, even in repositories that put an r-number in the image name.
+R=${P}_f7005mv3
+echo "[$(rel v1.4.0 false 2026-01-02T00:00:00Z $R-r100+9-abcdef0123.bin $R-full-r100+9-abcdef0123.bin $R-lite-r100+9-abcdef0123.bin)]" > "$T/data/other.json"
+echo lite > "$T/rom/zwrt-edition"
+running r100+7-aaaaaaaaaa "$(t '2026-02-01')"
+config repo someone/other
+expect "available r100+9-abcdef0123 $R-lite-r100+9-abcdef0123.bin"
+config repo someone/other device_match f7005mv3
+expect "available r100+9-abcdef0123 $R-lite-r100+9-abcdef0123.bin"
+echo "[$(rel v1.4.0 false 2026-01-02T00:00:00Z $R-lite-r100+9-abcdef0123.bin $R-full-r100+9-abcdef0123.bin)]" > "$T/data/other.json"
+echo full > "$T/rom/zwrt-edition"
+config repo someone/other device_match f7005mv3
+expect "available r100+9-abcdef0123 $R-full-r100+9-abcdef0123.bin"
 
 # Another repository with revisions in the image names
 S=zwrt-zte-zx279133-skyworth_sk-d840n
