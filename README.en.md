@@ -1,3 +1,13 @@
+# ZWRT-Mod · NNP test branch
+
+> This branch tracks upstream `master` and uses Linux 7.3.11. Manual builds cover Full and Lite editions for G7615AV5, G100P-17N3 (512 MiB, single system) and F7005MV3. The workflow produces test artifacts only. Do not use the legacy updater to switch architectures.
+>
+> G100P flash images require `CONFIG_ZWRT_MOD_G100P_NNP_TEST`. They have no automatic rollback and exclude the 256 MiB model. Confirm the board, back up settings and check your recovery path first. The upstream notes below describe their respective builds. PON, FTTR and Wi-Fi offload on Mod need separate validation on each board.
+>
+> The unmodified microcode has a [separate license](package/firmware/zte/LICENSE.nnp-firmware). Run `sha256sum -c SHA256SUMS` in `/lib/firmware/nnp` to check all four runtime files.
+
+---
+
 <img src="https://avatars.githubusercontent.com/u/53193414?s=200&v=4" alt="ImmortalWrt logo" width="120" height="120" align="right">
 
 # ZWRT (Native NPU Programmable Microcode Offload)
