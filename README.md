@@ -2,8 +2,8 @@
 
 ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支的增强分支，重点在 **FTTR 主从组网**（ZWRT 自己做迷你 OLT 主光猫和从光猫）、**Mesh**、**NPU / Wi-Fi 硬件转发**和几台机型的移植。固件在本仓库 [Releases](https://github.com/vhu231/ZWRT-Mod/releases) 发布，再同步到各机型仓库。
 
-- **上游原说明**：[README.origin.md](README.origin.md)。编译方法、支持机型、通用功能、PPU 槽位和调试接口都看那里。该文件是上游 `780d98e20c` 的 README 原文，最新版请看[上游仓库](https://github.com/fxfall/ZWRT#readme)。
-- **当前上游基线**：已合入上游 `next` 的 `780d98e20c`（内核 7.3.11）。各机型正式版对应的基线以各自更新日志为准。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
+- **上游原说明**：[README.origin.md](README.origin.md)。编译方法、支持机型、通用功能、PPU 槽位和调试接口都看那里。该文件是上游 `1016ff1b36` 的 README 原文，最新版请看[上游仓库](https://github.com/fxfall/ZWRT#readme)。
+- **当前上游基线**：已合入上游 `next` 的 `1016ff1b36`（上游内核 7.3.10，Mod 使用 7.3.11）。各机型正式版对应的基线以各自更新日志为准。Mesh 用的是上游 zmesh（`zmeshd` / `zmesh-agent` / `luci-app-zmesh`），我们的 Mesh 与 FTTR 入网功能是在它之上的附加改动。`v2026.12.21-86eb748cca` 及更早的版本还是旧的 zte-meshd。
 - **哪些测过、哪些没有**：见[实测状态](#实测状态)和[已知风险](#已知风险)，每个版本的细节以[更新日志](changelog)里的验证表为准。
 - **更新日志**：每个版本一个文件，都在 [`changelog/`](changelog)；Release 页只放固件下载和必看的提醒。
 - 本页只写 ZWRT-Mod 在上游之上的改动。以前写在 README 里的细节（组播来源对照表、4-Bulk DDR 与 FAST_STAT、FTTR 伴随口 lan1 的队列、PPU 槽位分配等）见[旧版 README](https://github.com/vhu231/ZWRT-Mod/blob/86eb748cca/README.md) 和 [`docs/`](docs)。
@@ -19,7 +19,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 **12 月 30 日测试版**　[G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5/releases/tag/v2026.12.30-a104c1a9a0) 和 [G100P / G100S-17N3](https://github.com/vhu231/ZWRT-G100P-17N3/releases/tag/v2026.12.30-a104c1a9a0) 当前测试 `a104c1a9a0`，默认仍走有线回程。详见[无线回程测试记录](changelog/v2026.12.30-a104c1a9a0.md)。使用外接硬盘的用户升级前请先备份，注意[中文文件名兼容性](changelog/v2026.12.30-be86e0b9d7.md)。
 
 - **G7615AV5 和 G100P 的 Full 与 Lite** 在首次开机时使用不同的默认设置。Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent：G7615AV5 插光纤自动入网；接普通 LAN 口（网线回程）时，需要先在主光猫上打开配对窗口（见下文 Mesh 一节）。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
-- **[F7005MV3 Lite 测试版](https://github.com/vhu231/ZWRT-F7005MV3/releases/tag/v2026.12.30-be86e0b9d7)**（15.33 MiB，未实机验证）保留光口管理、硬件转发、LuCI 和在线更新，移除 NAS、VPN 工具、SQM 和代理等应用。桥接端口、VLAN 和光口参数需按线路配置。首次切换版本类型请先备份配置和光口参数，使用同机型镜像手动升级并取消保留配置。仅适用于板名为 `zte,f7005mv3` 的移动版 `vid=5`。一键刷机仍使用正式版 Full。详见[验包和升级说明](https://github.com/vhu231/ZWRT-F7005MV3/blob/main/changelog/v2026.12.30-be86e0b9d7.md)。
+- **[F7005MV3 Lite 测试版](https://github.com/vhu231/ZWRT-F7005MV3/releases/tag/v2026.12.30-eb390a795e)**（15.33 MiB，未实机验证）保留光口管理、硬件转发、LuCI 和在线更新，移除 NAS、VPN 工具、SQM 和代理等应用。桥接端口、VLAN 和光口参数需按线路配置。首次切换版本类型请先备份配置和光口参数，使用同机型镜像手动升级并取消保留配置。仅适用于板名为 `zte,f7005mv3` 的移动版 `vid=5`。一键刷机仍使用正式版 Full。详见[验包和升级说明](https://github.com/vhu231/ZWRT-F7005MV3/blob/main/changelog/v2026.12.30-be86e0b9d7.md)。
 - G7615AV5 的发布固件不含 `cpufreq` / `luci-app-cpufreq`；各版本实际包含的软件包以 Release 附带的 `.manifest` 为准。
 - 各版附件以对应的 Release 为准。测试版可能另附诊断工具。过渡镜像、首次安装工具和救砖说明请按机型到对应仓库核对。
 
