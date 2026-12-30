@@ -179,7 +179,8 @@ const uci = confdir ? cursor(confdir) : cursor();
 
 uci.load('zmesh');
 let g = uci.get_all('zmesh', 'global') || {};
-
+/* Wi-Fi of an agent / FTTR slave belongs to zmesh-agent. */
+const agent_owned = (g.role == 'agent' || g.role == 'slave' || g.fttr_slave == '1');
 
 /*
  * On co-located AP + 802.11s mesh radios (e.g. mt7915e on DFS channels),
@@ -295,9 +296,14 @@ function extra_section(sn) {
 	       index(sn, 'zmesh_bss_') == 0;
 }
 
-/* APs of the AC page, made by apply-local-ac */
+/* Both apply-local-ac and zmesh-agent use this prefix. Only the agent
+ * stamps its AC_VAP_PLAN interfaces with zmesh_managed. */
 function ac_section(sn) {
 	return index(sn, 'zmesh_ac_') == 0;
+}
+
+function agent_ac_ap(s) {
+	return s.zmesh_managed == '1' && ac_section(s['.name'] || '');
 }
 
 /* Sections these scripts (or the old zte-meshd) created: removed on restore */
@@ -540,6 +546,8 @@ function restore_wireless(with_markers) {
 	for (let s in secs) {
 		const sn = s['.name'];
 		if (own_section(s)) {
+			if (!with_markers && agent_owned && agent_ac_ap(s))
+				continue;
 			if (with_markers || s.zmesh_managed == '1') {
 				uci.delete('wireless', sn);
 				dirty = true;
@@ -612,7 +620,7 @@ function carry_legacy_wifi() {
 	for (let s in ifaces) {
 		const sn = s['.name'] || '';
 		if (s.zmesh_managed == '1' && lan_ap(s) && s.device && !mesh_ap[s.device] &&
-		    !extra_section(sn))
+		    !extra_section(sn) && !ac_section(sn))
 			mesh_ap[s.device] = s;
 	}
 	let dirty = false;
@@ -657,9 +665,6 @@ function carry_legacy_wifi() {
 		uci.commit('wireless');
 }
 
-/* Wi-Fi of an agent / FTTR slave belongs to zmesh-agent: never touch it here */
-const agent_owned = (g.role == 'agent' || g.role == 'slave' || g.fttr_slave == '1');
-
 if ('--guest-check' in ARGV)
 	exit(guest_wan_zone() ? 0 : 1);
 if (legacy_only) {
@@ -678,7 +683,8 @@ if (agent_owned) {
 	const undone = sched_undo();
 	const left = [];
 	uci.foreach('wireless', 'wifi-iface', (s) => {
-		if (extra_section(s['.name'] || '') || ac_section(s['.name'] || ''))
+		const sn = s['.name'] || '';
+		if (extra_section(sn) || (ac_section(sn) && s.zmesh_managed != '1'))
 			push(left, s['.name']);
 	});
 	for (let sn in left)
