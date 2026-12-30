@@ -699,6 +699,7 @@ static void omci_stock_log(const struct fttr_onu *onu)
 static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool resend)
 {
 	struct omci_req r;
+	int rc;
 
 	if (!omci_prov_req(onu, &r)) {
 		bool ok = onu->prov_phase == OMCI_PROV_CONFIG && !onu->prov_failed;
@@ -728,8 +729,14 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 	} else {
 		onu->prov_resends++;
 	}
-	if (!omci_send_tid(ctx, onu->omci_gem, onu->prov_tid, r.type, r.me_class, r.me_inst, r.c))
+	rc = omci_send_tid(ctx, onu->omci_gem, onu->prov_tid, r.type, r.me_class, r.me_inst, r.c);
+	ctx->omci_tx.provision_attempts++;
+	if (rc) {
+		ctx->omci_tx.provision_errors++;
+		ctx->omci_tx.last_errno = (uint32_t)-rc;
+	} else {
 		onu->prov_sent++;
+	}
 	onu->prov_sent_ms = fttr_mono_ms();
 	onu->provision_mono = fttr_mono_sec();
 }
@@ -1322,6 +1329,7 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	    ntohs(f->me_class_be) != r.me_class || ntohs(f->me_inst_be) != r.me_inst)
 		return;
 
+	ctx->omci_rx.provision_matches++;
 	fttr_omci_answered(onu, onu->prov_sent - 1U);
 	if (onu->prov_phase >= OMCI_PROV_OLTG) {
 		omci_auth_reply(ctx, onu, f->content, f->msg_type == (0x20U | (r.type & 0x1fU)));
@@ -1931,6 +1939,7 @@ static void omci_audit_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 
 void omci_olt_handle_rx(struct fttr_ctx *ctx)
 {
+	struct fttr_omci_rx *rx = &ctx->omci_rx;
 	struct zx201_omci_frame f;
 	int64_t mono_now = fttr_mono_sec();
 
@@ -1939,20 +1948,32 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
+			if (errno != EAGAIN && errno != EWOULDBLOCK)
+				rx->socket_errors++;
 			break;
 		}
+		rx->socket_frames++;
 		/* Discard short non-OMCI frames (e.g. IPv6 RS/DAD on mini-olt)
 		 * without prematurely breaking the socket drain loop.
 		 */
-		if ((size_t)n < sizeof(f))
+		if ((size_t)n < sizeof(f)) {
+			rx->short_frames++;
 			continue;
-		/* The chip fills in DA, SA and type itself, so do not match them.
-		 * AR or a clear AK would be our own request, not a response.
-		 */
-		if (ntohs(f.tpid_be) != 0x0701U || f.dev_id != 0x0aU ||
-		    ntohl(f.trailer_len_be) != 0x00000028U ||
-		    (f.msg_type & 0x60U) != 0x20U)
+		}
+		/* The chip fills in DA, SA and type itself, so do not match them. */
+		if (ntohs(f.tpid_be) != 0x0701U) {
+			rx->other_tpid++;
 			continue;
+		}
+		if (f.dev_id != 0x0aU || ntohl(f.trailer_len_be) != 0x00000028U) {
+			rx->bad_format++;
+			continue;
+		}
+		/* Includes our own requests and autonomous ONU messages. */
+		if ((f.msg_type & 0x60U) != 0x20U) {
+			rx->non_response++;
+			continue;
+		}
 
 		/* The ONU whose OMCC this is (Configure_Port-ID), not the slot
 		 * the GEM number happens to index. Today omci_gem = onu_id, so
@@ -1967,8 +1988,12 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 				break;
 			}
 		}
-		if (!o)
+		if (!o) {
+			rx->unknown_gem++;
 			continue;
+		}
+
+		rx->responses++;
 		o->last_seen_mono = mono_now;
 		o->omci_rx_mono = mono_now;
 		ctx->idle_ticks = 0;

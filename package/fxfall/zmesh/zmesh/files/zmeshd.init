@@ -676,7 +676,7 @@ restore_local_wifi_if_disabled() {
 # them as its own; so do the marks of what the controller wrote to the APs and
 # the note that the Mesh profile follows them (zmesh.global.local_wifi)
 drop_controller_aps() {
-	grep -qE 'zmesh_((guest|iot|bss|sched|ac|vlan)_|set_ssid|(orig|set)_(nasid|beacon_prot))' /etc/config/wireless /etc/config/network 2>/dev/null || \
+	grep -qE 'zmesh_((guest|iot|bss|sched|ac|vlan)_|set_ssid|orig_wds|orig_multi_ap|orig_wps_pushbutton|set_ac_ap|(orig|set)_(nasid|beacon_prot))' /etc/config/wireless /etc/config/network 2>/dev/null || \
 		[ "$(uci -q get zmesh.global.local_wifi || echo 0)" != 0 ] || return 0
 	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
 		case "$(uci -q get zmesh.global.role)" in agent|slave) ;; *) return 0 ;; esac

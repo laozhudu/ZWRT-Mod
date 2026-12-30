@@ -981,26 +981,29 @@ static void test_auth_timeouts(void)
 	assert(!o->omci_loss && sl[1].regs == 1U);
 }
 
-/* Start a new exchange on the existing OMCC. Both the MIB reset and
- * the first OLT-G Set of the LOID check have the slow timer.
- */
-static void prov_start(bool auth, bool fail)
+static void prov_begin(bool auth)
 {
 	struct fttr_onu *o = &ctx.onus[0];
 
-	start(auth ? FTTR_LOID_ONLY : FTTR_LOID_LEGACY, 0);
-	omci_olt_handle_rx(&ctx);
 	o->state = ONU_STATE_O5_OPERATION;
 	fttr_onu_auth_reset(&ctx, o);
 	assert(!o->auth_lost && !o->prov_resends && !o->prov_sent);
-	if (fail)
-		fail_send_me = auth ? 131U : 2U;
 	if (auth)
 		omci_olt_auth_start(&ctx, o);
 	else
 		assert(!omci_olt_provision_onu(&ctx, o));
-	assert(!fail_send_me && rxn == !fail && !o->prov_resends && o->prov_sent == !fail);
 	assert(o->prov_phase == (auth ? OMCI_PROV_OLTG : OMCI_PROV_RESET));
+}
+
+/* MIB reset and the OLT-G Set of the LOID check have the slow timer. */
+static void prov_start(bool auth, bool fail)
+{
+	start(auth ? FTTR_LOID_ONLY : FTTR_LOID_LEGACY, 0);
+	omci_olt_handle_rx(&ctx);
+	if (fail)
+		fail_send_me = auth ? 131U : 2U;
+	prov_begin(auth);
+	assert(!fail_send_me && rxn == !fail && !ctx.onus[0].prov_resends && ctx.onus[0].prov_sent == !fail);
 }
 
 static void prov_wait(unsigned int ms)
@@ -1020,6 +1023,7 @@ static void unsent_reply(void)
 	const uint8_t phase = o->prov_phase;
 	const uint16_t tid = o->prov_tid;
 	struct zx201_omci_frame f = failed_send;
+	const uint64_t matches = ctx.omci_rx.provision_matches;
 
 	assert(!rxn && ntohs(f.tc_id_be) == tid);
 	f.msg_type = 0x20U | (f.msg_type & 0x1fU);
@@ -1027,6 +1031,7 @@ static void unsent_reply(void)
 	rxq[rxn++] = f;
 	omci_olt_handle_rx(&ctx);
 	assert(o->prov_tid == tid && o->prov_phase == phase && !rxn);
+	assert(ctx.omci_rx.provision_matches == matches);
 }
 
 static void fail_resends(uint16_t me, unsigned int ms)
@@ -1068,11 +1073,32 @@ static void test_prov_send_error(void)
 			}
 			assert(o->prov_tid == tid && ntohs(rxq[0].tc_id_be) == tid);
 			assert(o->prov_sent == (k == 2 ? 2U : 1U));
+			const uint64_t matches = ctx.omci_rx.provision_matches;
 			sl[0].hung = true; /* stop after the first reply */
 			omci_olt_handle_rx(&ctx);
+			assert(ctx.omci_rx.provision_matches == matches + 1U);
 			assert(o->prov_phase == (auth ? OMCI_PROV_AUTH_LOID : OMCI_PROV_UPLOAD));
 			assert(!o->prov_resends && o->prov_tid != tid && o->omci_loss == (k == 2));
 		}
+
+		/* Even an invalid descriptor must reserve a new ID. Once
+		 * the retry is in flight an old matching reply can still arrive.
+		 */
+		prov_start(auth, false);
+		const struct zx201_omci_frame late = rxq[--rxn];
+		const int fd = ctx.omci_sock;
+		ctx.omci_sock = -1;
+		prov_begin(auth);
+		ctx.omci_sock = fd;
+		const uint16_t reserved = o->prov_tid;
+		assert(!o->prov_sent && !rxn && reserved != ntohs(late.tc_id_be));
+		prov_wait(OMCI_TIMEOUT_SLOW_MS);
+		assert(rxn == 1U && ntohs(rxq[0].tc_id_be) == reserved);
+		omci_prov_reply(&ctx, o, &late);
+		assert(o->prov_tid == reserved && o->prov_resends == 1U && rxn == 1U);
+		sl[0].hung = true;
+		omci_olt_handle_rx(&ctx);
+		assert(o->prov_tid != reserved && !o->omci_loss);
 
 		/* Exhaust the same retry budget, with zero or one actual send.
 		 * Only the latter can take us up to the re-registration limit.
@@ -2342,6 +2368,8 @@ static void test_poll_send_error(void)
 	sl[0].mute_me = 2;
 	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && o->sync_unanswered == 255U);
 	sim_usleep(OMCI_TIMEOUT_MS * 1000U);
+	o->telemetry_turn = 1;
+	fail_poll(2);
 	o->telemetry_turn = 1;
 	sl[0].mute_me = 0;
 	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && o->sync_unanswered == 255U);

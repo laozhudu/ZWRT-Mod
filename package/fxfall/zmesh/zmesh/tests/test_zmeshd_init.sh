@@ -11,6 +11,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p "$T/run"
 sed \
 	-e '1d' \
+	-e "s|/etc/config/|$T/config/|g" \
+	-e "s|/usr/libexec/zmesh/sync-local-wifi|$T/sync|g" \
 	-e "s|/var/run/zmesh|$T/run|g" \
 	"$FILES/zmeshd.init" > "$T/zmeshd"
 
@@ -62,5 +64,41 @@ clients="c1 c2 c3 c4 c5 c6 c7 c8 c9"
 generate_json_config
 expected='"client_pins": [{"mac": "02:00:00:00:00:01", "node": "02:00:00:00:00:A1", "band": ""}, {"mac": "02:00:00:00:00:02", "node": "", "band": "5g"}, {"mac": "02:00:00:00:00:04", "node": "02:00:00:00:00:A1", "band": "5g"}, {"mac": "02:00:00:00:00:05", "node": "", "band": "6g"}, {"mac": "02:00:00:00:00:09", "node": "", "band": "5g"}]'
 [ "$(pins)" = "$expected" ] || fail "clients: $(pins)"
+
+# Release the old primary AP even if only one setting remains.
+mkdir "$T/config"
+touch "$T/config/network"
+printf '#!/bin/sh\ntouch "%s/released"\n' "$T" >"$T/sync"
+chmod +x "$T/sync"
+uci() {
+	case "$3" in
+	zmesh.global.local_wifi) echo "$managed" ;;
+	zmesh.global.fttr_slave) echo "$satellite" ;;
+	zmesh.global.role) echo "$role" ;;
+	*) return 1 ;;
+	esac
+}
+expect_release() {
+	rm -f "$T/released"
+	drop_controller_aps
+	actual=0
+	[ ! -f "$T/released" ] || actual=1
+	[ "$actual" = "$1" ] || fail "AP release: $2"
+}
+
+managed=0 satellite=0 role=agent
+for marker in orig_wds orig_multi_ap orig_wps_pushbutton set_ac_ap \
+		orig_nasid set_nasid orig_beacon_prot set_beacon_prot set_ssid ac_profile; do
+	printf "option zmesh_%s '1'\n" "$marker" >"$T/config/wireless"
+	expect_release 1 "$marker"
+done
+role=controller
+expect_release 0 controller
+satellite=1
+expect_release 1 fttr_slave
+: >"$T/config/wireless"
+expect_release 0 unmanaged
+managed=1
+expect_release 1 local_wifi
 
 echo "test_zmeshd_init: OK"

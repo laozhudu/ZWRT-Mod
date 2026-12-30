@@ -105,6 +105,8 @@ static struct {
 } slave;
 
 static struct zx201_omci_frame rxq[64];
+static int sim_rx_errno;
+static bool sim_rx_short;
 static int sim_tx_errno;
 static bool sim_tx_short;
 static double sim_burst_dbm;
@@ -458,6 +460,16 @@ static ssize_t sim_recv(int fd, void *buf, size_t n, int flags)
 {
 	(void)fd;
 	(void)flags;
+	if (sim_rx_errno) {
+		errno = sim_rx_errno;
+		sim_rx_errno = 0;
+		return -1;
+	}
+	if (sim_rx_short) {
+		sim_rx_short = false;
+		memset(buf, 0, n - 1);
+		return (ssize_t)n - 1;
+	}
 	if (!rxn) {
 		errno = EAGAIN;
 		return -1;
@@ -534,6 +546,8 @@ void fttr_omci_diag_done(struct fttr_ctx *c, int rc)
 
 static void reset_sim_hw(void)
 {
+	sim_rx_errno = 0;
+	sim_rx_short = false;
 	sim_tx_errno = 0;
 	sim_tx_short = false;
 	sim_burst_dbm = -18.5;
@@ -697,6 +711,132 @@ static void test_laser_lease_and_shutoff(void)
 	assert(fpga132_olt_is_laser_dark(&ctx, NULL));
 }
 
+static void test_omci_rx_counters(void)
+{
+	const struct fttr_omci_rx *rx = &ctx.omci_rx;
+	struct fttr_onu *o = &ctx.onus[0];
+	struct zx201_omci_frame reset;
+
+	reset_sim_hw();
+	ctx.is_fpga132 = true;
+	o->present = o->online = true;
+	o->state = ONU_STATE_O5_OPERATION;
+	o->auth_state = FTTR_AUTH_OPEN;
+	ctx.cfg.loid_mode = FTTR_LOID_LEGACY;
+	slave.here = true;
+	slave.st = 5U;
+	assert(omci_olt_provision_onu(&ctx, o) == 0);
+	assert(rxn == 1U && o->prov_phase == OMCI_PROV_RESET);
+	reset = rxq[0];
+	slave.here = false; /* no further replies from the simulator */
+
+	/* A mixed batch on ETH_P_ALL. Only a late reply passes the filters. */
+	sim_rx_errno = EINTR;
+	sim_rx_short = true;
+	rxn = 8U;
+	for (unsigned int i = 0; i < rxn; i++)
+		rxq[i] = reset;
+	rxq[0].tpid_be = htons(0x86ddU);
+	rxq[1].dev_id = 0U;
+	rxq[2].trailer_len_be = 0U;
+	rxq[3].msg_type = OMCI_ACT_MIB_RESET; /* our request */
+	rxq[4].msg_type = 0x10U; /* autonomous notification */
+	rxq[5].gem_be = htons(FTTR_MAX_ONUS);
+	rxq[6].gem_be = htons(1U); /* absent ONU */
+	rxq[7].tc_id_be ^= htons(1U);
+	omci_olt_handle_rx(&ctx);
+	assert(!rxn && !rx->socket_errors && rx->socket_frames == 9U);
+	assert(rx->short_frames == 1U && rx->other_tpid == 1U && rx->bad_format == 2U);
+	assert(rx->non_response == 2U && rx->unknown_gem == 2U);
+	assert(rx->responses == 1U && !rx->provision_matches);
+	assert(o->prov_phase == OMCI_PROV_RESET);
+
+	/* A Reset reply can be followed by an Upload timeout at 0/0. */
+	rxq[rxn++] = reset;
+	omci_olt_handle_rx(&ctx);
+	assert(o->prov_phase == OMCI_PROV_UPLOAD);
+	for (unsigned int i = 0; i <= OMCI_RESENDS; i++) {
+		sim_usleep(OMCI_TIMEOUT_SLOW_MS * 1000U);
+		(void)omci_olt_provision_tick(&ctx);
+	}
+	assert(o->prov_phase == OMCI_PROV_CONFIG && !o->prov_total);
+	sim_rx_errno = EIO;
+	omci_olt_handle_rx(&ctx);
+	assert(rx->socket_errors == 1U && rx->socket_frames == 10U);
+	assert(rx->responses == 2U && rx->provision_matches == 1U);
+
+	/* The OMCC GEM can differ from the ONU slot. The old slot number is
+	 * no longer a match, but the new GEM still carries a late response.
+	 */
+	o->omci_gem = 0x23U;
+	rxq[rxn++] = reset;
+	reset.gem_be = htons(o->omci_gem);
+	rxq[rxn++] = reset;
+	omci_olt_handle_rx(&ctx);
+	assert(!rxn && rx->socket_frames == 12U && rx->unknown_gem == 3U);
+	assert(rx->responses == 3U && rx->provision_matches == 1U);
+}
+
+static void test_omci_tx_counters(void)
+{
+	const struct fttr_omci_tx *tx = &ctx.omci_tx;
+	struct fttr_onu *o = &ctx.onus[0];
+	const unsigned int errors[] = { 0, EAGAIN, EBADF, EIO };
+
+	for (unsigned int i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+		unsigned int err = errors[i];
+		uint16_t tid, seq;
+
+		reset_sim_hw();
+		ctx.is_fpga132 = true;
+		o->present = o->online = true;
+		o->state = ONU_STATE_O5_OPERATION;
+		o->auth_state = FTTR_AUTH_OPEN;
+		ctx.cfg.loid_mode = FTTR_LOID_LEGACY;
+		if (err == EBADF)
+			ctx.omci_sock = -1;
+		sim_tx_errno = err == EAGAIN ? EAGAIN : 0;
+		sim_tx_short = err == EIO;
+		assert(!tx->provision_attempts && !tx->provision_errors && !tx->last_errno);
+
+		/* All attempts use the same timer. Only a sent Reset can time out. */
+		assert(omci_olt_provision_onu(&ctx, o) == 0);
+		tid = o->prov_tid;
+		seq = ctx.omci_tid_seq;
+		for (unsigned int j = 0; j <= OMCI_RESENDS; j++) {
+			assert(o->prov_tid == tid && ctx.omci_tid_seq == seq);
+			assert(o->prov_phase == OMCI_PROV_RESET);
+			assert(o->prov_resends == j && o->prov_sent == (err ? 0U : j + 1U));
+			assert(tx->provision_attempts == j + 1U);
+			assert(tx->provision_errors == (err ? j + 1U : 0U));
+			assert(tx->last_errno == err);
+			sim_usleep(OMCI_TIMEOUT_SLOW_MS * 1000U);
+			assert(omci_olt_provision_tick(&ctx) == (j < OMCI_RESENDS));
+		}
+		assert(o->prov_phase == OMCI_PROV_IDLE && o->omci_timeouts == (err ? 0U : 1U));
+		assert(!ctx.omci_rx.socket_errors && !ctx.omci_rx.socket_frames);
+
+		/* Polls are independent, and a successful new run keeps the totals. */
+		o->telemetry_turn = 1U;
+		assert(omci_olt_poll_onu_telemetry(&ctx, o) == -(int)err);
+		assert(o->sync_unanswered == (err ? 0U : 1U));
+		assert(tx->provision_attempts == OMCI_RESENDS + 1U);
+		ctx.omci_sock = 9;
+		sim_tx_errno = 0;
+		sim_tx_short = false;
+		slave.here = true;
+		slave.st = 5U;
+		assert(omci_olt_provision_onu(&ctx, o) == 0);
+		assert(rxn == 1U);
+		slave.here = false;
+		omci_olt_handle_rx(&ctx);
+		assert(o->prov_phase == OMCI_PROV_UPLOAD && ctx.omci_rx.provision_matches == 1U);
+		assert(tx->provision_attempts == OMCI_RESENDS + 3U);
+		assert(tx->provision_errors == (err ? OMCI_RESENDS + 1U : 0U));
+		assert(tx->last_errno == err);
+	}
+}
+
 static void run_daemon_loop(int steps)
 {
 	for (int s = 0; s < steps; s++) {
@@ -832,6 +972,8 @@ int main(void)
 	test_spi_7b_framing_and_bounds();
 	test_standby_and_hot_activation();
 	test_laser_lease_and_shutoff();
+	test_omci_rx_counters();
+	test_omci_tx_counters();
 	test_ranging_loid_omci_stats_and_hwdba();
 	cleanup_sysfs_dir();
 	printf("test_fpga132_olt: all passed\n");
