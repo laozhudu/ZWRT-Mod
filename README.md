@@ -1,6 +1,6 @@
-# ZWRT-Mod · NNP 测试分支
+# ZWRT-Mod · NNP
 
-> 本分支基于上游 `master` 和 Linux 7.3.11。手动构建覆盖 G7615AV5、G100P-17N3（512 MiB 单系统）和 F7005MV3 的 Full、Lite 版本。构建产物仅供测试，工作流不发布版本。请勿用旧版 OTA 跨架构升级。
+> ZWRT-Mod 的 `master` 跟随上游 `master`，使用 Linux 7.3.11。手动构建覆盖 G7615AV5、G100P-17N3（512 MiB 单系统）和 F7005MV3 的 Full、Lite 版本。构建产物仅供测试，工作流不发布版本。请勿用旧版 OTA 跨架构升级。
 >
 > G100P 测试镜像需要显式启用 `CONFIG_ZWRT_MOD_G100P_NNP_TEST`，无自动回滚，不适用于 256 MiB 版。操作前先确认机型、配置备份和可用的救援路径。下方为上游说明，实机记录仅适用于其标注的硬件和固件。Mod 的 PON、FTTR 和 Wi-Fi 卸载仍需分机型验收。
 >
