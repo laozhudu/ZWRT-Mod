@@ -1,6 +1,6 @@
 // The notice of view/zmesh/overview.js for a node the join gate refuses: which
 // nodes get one, that their names stay text, what the button sends. Also
-// verify the status and actions for bridged and adopted FTTR agents.
+// verify FTTR agent actions and both controller and agent pairing windows.
 // Run: node package/fxfall/zmesh/luci-app-zmesh/tests/admit_ui_test.js
 const fs = require('fs');
 const path = require('path');
@@ -10,12 +10,13 @@ const check = (c, w) => { console.log((c ? 'PASS ' : 'FAIL ') + w); if (!c) fail
 String.prototype.format = function(...a) { return this.replace(/%[sd]/g, () => a.shift()); };
 const E = (tag, attr, kids) => ({ tag, attr, kids });
 let writable = true, modal = null, sent = null;
+let reply = { ok: true }, notices = [], refreshed = 0;
 const api = new Proxy({
 	confirmModal(title, msg, label, ok) { modal = { title, msg, label, ok }; },
-	meshAction(p) { sent = p; return Promise.resolve({ ok: true }); }
+	meshAction(p) { sent = p; return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply); }
 }, { get: (o, k) => o[k] || (() => '') });
 const view = new Function('view', 'dom', 'poll', 'ui', 'api', 'floorplan', 'L', 'E', '_', 'window', src)(
-	{ extend: o => o }, {}, {}, { addTimeLimitedNotification() {} }, api,
+	{ extend: o => o }, {}, {}, { addTimeLimitedNotification(_, n, ms, type) { notices.push([ type, n.kids ]); } }, api,
 	new Proxy({}, { get: () => () => '' }),
 	{ hasViewPermission: () => writable, url: s => s }, E, s => s, {});
 Object.assign(view, { refresh() {}, syncTopoWrapUi() {}, renderRoamingEngineCard: () => '', renderGlobalClientsCard: () => '' });
@@ -66,6 +67,32 @@ const EVIL = '<img src=x onerror=alert(1)>', MAC = '02:00:00:00:00:81';
 	check(!render([ { node_id: MAC, need_admit: true } ], adopted).btns.length,
 		'a stale node list cannot offer controller-side admission after FTTR adoption');
 	check(render([], { enabled: false }).html.includes('Disabled'), 'disabled controller stays disabled');
+	view.refresh = () => refreshed++;
+	for (const mode of [ 'agent_onboard', 'wps' ]) {
+		let close;
+		walk(view.renderPairPanel({ pair_mode: mode }, 40, null), n => {
+			if (n.tag === 'button') close = n.attr.click;
+		});
+		notices = []; refreshed = 0;
+		reply = { ok: true, warning: 'WPS still active' };
+		await close();
+		check(sent.cmd === 'stop_pair' && notices.some(([t, msg]) => t === 'warning' && msg[0] === reply.warning) &&
+			refreshed === 1, mode + ': partial WPS cancellation is visible');
+		notices = [];
+		reply = { ok: false, error: 'waiting for daemon' };
+		await close();
+		check(notices.some(([t, msg]) => t === 'danger' && msg[0] === reply.error) && refreshed === 2,
+			mode + ': stop failure shown and state refreshed');
+	}
+	notices = [];
+	reply = { ok: true, warning: 'Mesh only' };
+	await view.triggerWpsPair(null, 'controller');
+	check(sent.cmd === 'wps_press' && notices.some(([t, msg]) => t === 'warning' && msg[0] === reply.warning) &&
+		!notices.some(([t]) => t === 'notice'), 'partial start does not announce working WPS');
+	notices = [];
+	reply = new Error('transport');
+	await view.triggerWpsPair(null, 'agent');
+	check(!view.busy && notices.some(([t]) => t === 'danger'), 'RPC failure visible and pairing can be retried');
 	writable = false;
 	check(render([ { node_id: MAC, need_admit: true } ]).btns[0].attr.disabled === 'disabled', 'read-only session: button disabled');
 	check(render([]).btns.length === 0, 'nothing without nodes');

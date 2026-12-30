@@ -487,6 +487,9 @@ msgstr "节点详情 —"
 msgid "Unable to open pairing window"
 msgstr "无法开启配对窗口"
 
+msgid "Unable to close pairing window"
+msgstr "无法关闭配对窗口"
+
 msgid "Agent pairing window opened (120s). Press the WPS / Mesh button on the controller, or start pairing from the controller Web UI."
 msgstr "已开启子节点配对窗口（120 秒）。请按下主路由的 WPS / Mesh 按键，或在主路由页面开启配对。"
 

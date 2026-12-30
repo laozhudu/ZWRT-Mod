@@ -506,25 +506,32 @@ return view.extend({
 	},
 
 	triggerWpsPair: function(container, preferRole) {
+		return this.pairAction(container, { cmd: 'wps_press', seconds: 120, prefer_role: preferRole || 'auto' });
+	},
+
+	pairAction: function(container, payload) {
 		var self = this;
-		var pref = preferRole || 'auto';
 		if (self.busy)
 			return;
 		self.busy = true;
-		api.meshAction({ cmd: 'wps_press', seconds: 120, prefer_role: pref }).then(function(r) {
+		var opening = payload.cmd === 'wps_press';
+		var fallback = opening ? _('Unable to open pairing window') : _('Unable to close pairing window');
+		return api.meshAction(payload).catch(function() {
+			return { ok: false, error: fallback };
+		}).then(function(r) {
 			self.busy = false;
-			if (r && r.ok === false) {
-				ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || _('Unable to open pairing window')) ]), 4000, 'danger');
-				return;
+			if (!r || !r.ok)
+				ui.addTimeLimitedNotification(null, E('p', {}, [ String((r && r.error) || fallback) ]), 5000, 'danger');
+			if (r && r.warning)
+				ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.warning) ]), 6000, 'warning');
+			else if (opening && r && r.ok) {
+				var isSub = r.pair_mode === 'agent_onboard' || payload.prefer_role === 'agent';
+				var msg = isSub ?
+					_('Agent pairing window opened (120s). Press the WPS / Mesh button on the controller, or start pairing from the controller Web UI.') :
+					_('Pairing window opened (120s): press the Mesh or WPS button on the agent node, or connect it directly to a LAN port via Ethernet.');
+				ui.addTimeLimitedNotification(null, E('p', {}, msg), 4500, 'notice');
 			}
-			var isSub = (r && r.pair_mode === 'agent_onboard') || pref === 'agent';
-			var msg = isSub ?
-				_('Agent pairing window opened (120s). Press the WPS / Mesh button on the controller, or start pairing from the controller Web UI.') :
-				_('Pairing window opened (120s): press the Mesh or WPS button on the agent node, or connect it directly to a LAN port via Ethernet.');
-			ui.addTimeLimitedNotification(null, E('p', {}, msg), 4500, 'notice');
 			self.refresh(container);
-		}).catch(function() {
-			self.busy = false;
 		});
 	},
 
@@ -543,7 +550,7 @@ return view.extend({
 					'type': 'button',
 					'class': 'zmesh-btn',
 					'click': function() {
-						api.meshAction({ cmd: 'stop_pair' }).then(function() { self.refresh(container); });
+						return self.pairAction(container, { cmd: 'stop_pair' });
 					}
 				}, _('Close Pairing Window Early'))
 			]);
@@ -582,7 +589,7 @@ return view.extend({
 					'type': 'button',
 					'class': 'zmesh-btn zmesh-btn-sm',
 					'click': function() {
-						api.meshAction({ cmd: 'stop_pair' }).then(function() { self.refresh(container); });
+						return self.pairAction(container, { cmd: 'stop_pair' });
 					}
 				}, _('Close Pairing Window'))
 			]),
