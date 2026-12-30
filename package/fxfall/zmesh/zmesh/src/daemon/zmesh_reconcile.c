@@ -153,6 +153,13 @@ bool zmesh_node_supports_tagged_vlan(const struct zmesh_node_ir *nd,
 	return false;
 }
 
+static bool ext_supports_ac_vaps(const struct zmesh_node_ir *nd, uint32_t ext_caps)
+{
+	return strcmp(nd->proto_id, "zmesh_ext") == 0 &&
+	       ((ext_caps & ZMESH_EXT_CAP_AC_VAP_VLAN) != 0U ||
+		(nd->caps_mask & ZMESH_CAP_8021Q_VAP) != 0U);
+}
+
 static bool node_supports_ft_11r(const struct zmeshd_state *st,
 				 const struct zmesh_node_ir *nd,
 				 const struct zmesh_wlan_profile *prof)
@@ -305,8 +312,11 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 	}
 
 	if (plan->vap_count > 0U) {
+		const bool ac_vaps = !ac->flat && (!nd || ext_supports_ac_vaps(nd, ext_caps) ||
+						  strcmp(nd->proto_id, "owrt_ubus") == 0);
 		uint32_t crc = 0xFFFFFFFFU;
 		uint8_t k;
+		crc = crc32_u8(crc, ac_vaps ? 1U : 0U);
 		crc = crc32_u8(crc, ac->wifi5_compat ? 1U : 0U);
 		crc = crc32_u16(crc, ac->beacon_int_ms);
 		for (k = 0U; k < plan->vap_count; ++k) {
@@ -322,6 +332,11 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 						      (ev->l2_isolate ? 2U : 0U) |
 						      (p->roam_11k ? 4U : 0U) |
 						      (p->roam_11v ? 8U : 0U)));
+			/* SYNC_FT carries only the primary profile. */
+			if (ac_vaps) {
+				crc = crc32_u8(crc, ev->ft_11r_en ? 1U : 0U);
+				crc = crc32_u16(crc, ev->derived_mdid);
+			}
 		}
 		plan->hashes[ZMESH_DOM_VAP_PLAN] = crc32_finish_nonzero(crc);
 	} else if (plan->vap_degraded) {
@@ -689,8 +704,10 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 				    size_t node_idx,
 				    zmesh_reconcile_dom_t dom,
 				    const struct zmesh_node_plan *plan,
-				    struct zmesh_dom_shadow *ds)
+				    struct zmesh_node_shadow *sh,
+				    bool clear_ac)
 {
+	struct zmesh_dom_shadow *ds = &sh->dom[dom];
 	struct zmesh_action_ir *act = &st->ac_act_scratch;
 	/* No wlan_profile: the nodes get the profile by WSC M2 / WIRELESS_SYNC */
 	const bool flat = st->mgmt->active->flat;
@@ -747,6 +764,7 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 
 	switch (dom) {
 	case ZMESH_DOM_VAP_PLAN: {
+		const bool ac_ext = ext_supports_ac_vaps(nd, st->node_ext[node_idx].caps);
 		zmesh_err_t rc;
 		if (plan->vap_degraded) {
 			ds->state = ZMESH_SYNC_DEGRADED;
@@ -755,15 +773,13 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 		}
 
 		/* 1. ZMesh-Ext v3.1 (0x14 AC_VAP_PLAN) & owrt_ubus multi-VAP 802.1Q lowering */
-		if (plan->vap_count > 0U && !flat &&
-		    ((strcmp(nd->proto_id, "zmesh_ext") == 0 &&
-		      ((st->node_ext[node_idx].caps & ZMESH_EXT_CAP_AC_VAP_VLAN) != 0U ||
-		       (nd->caps_mask & ZMESH_CAP_8021Q_VAP) != 0U)) ||
-		     strcmp(nd->proto_id, "owrt_ubus") == 0)) {
+		if (clear_ac || (plan->vap_count > 0U && !flat &&
+				 (ac_ext || strcmp(nd->proto_id, "owrt_ubus") == 0))) {
 			struct zmesh_ext_ac_vap_plan_msg *vmsg = &st->ac_vap_msg_scratch;
-			uint8_t k, cnt = (plan->vap_count > ZMESH_WIRE_MAX_AC_VAPS) ?
-					 ZMESH_WIRE_MAX_AC_VAPS : plan->vap_count;
+			uint8_t k, cnt = clear_ac ? 0U : plan->vap_count;
 
+			if (cnt > ZMESH_WIRE_MAX_AC_VAPS)
+				cnt = ZMESH_WIRE_MAX_AC_VAPS;
 			memset(vmsg, 0, sizeof(*vmsg));
 			vmsg->tx_id       = ++st->ac_tx_seq;
 			vmsg->cfg_rev     = st->mgmt->active->generation;
@@ -797,8 +813,19 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 			act->mgmt_vid   = st->mgmt->active->mgmt_vlan;
 			rc = zmeshd_ir_exec_action(&st->ir, hapi, nd, act);
 			zmesh_wipe_secret(vmsg, sizeof(*vmsg));
-			if (rc == ZMESH_OK)
+			if (ac_ext) {
+				/* A WSC fallback cannot acknowledge a failed 0x14 send. */
+				if (rc != ZMESH_OK)
+					return rc;
+				sh->ac_vaps_pushed = cnt != 0U;
+				if (!clear_ac || !flat || plan->vap_count == 0U)
+					return ZMESH_OK;
+				/* Clearing succeeded. Retry only the flat sync if it fails. */
+				ds->pushed_hash = 0U;
+				memset(act, 0, sizeof(*act));
+			} else if (rc == ZMESH_OK) {
 				return ZMESH_OK;
+			}
 		}
 
 		/* 2. Standard WFA EasyMesh R2: paired 0x8003 Policy Config (TLV 0xB5 + 0xB6, FG-AC-02) */
@@ -1094,6 +1121,9 @@ void zmesh_reconcile_tick(struct zmeshd_state *st, uint64_t now_ms)
 		for (d = 0U; d < (unsigned int)ZMESH_DOM_COUNT; ++d) {
 			struct zmesh_dom_shadow *ds = &sh->dom[d];
 			uint32_t want = plan->hashes[d];
+			const bool clear_ac = d == ZMESH_DOM_VAP_PLAN && sh->ac_vaps_pushed &&
+				(st->mgmt->active->flat || plan->vap_count == 0U) &&
+				ext_supports_ac_vaps(nd, st->node_ext[i].caps);
 			zmesh_err_t rc;
 
 			if (ds->desired_hash != want) {
@@ -1105,7 +1135,9 @@ void zmesh_reconcile_tick(struct zmeshd_state *st, uint64_t now_ms)
 					    ZMESH_SYNC_IDLE : ZMESH_SYNC_PENDING;
 			}
 
-			if (ds->pushed_hash == ds->desired_hash) {
+			/* A reconnect or force resets pushed_hash, including a pending removal. */
+			if (ds->pushed_hash == ds->desired_hash &&
+			    (!clear_ac || ds->state == ZMESH_SYNC_DEGRADED)) {
 				if (d == (unsigned int)ZMESH_DOM_RADIO_CFG &&
 				    ds->desired_hash != 0U)
 					observe_radio_clamp(nd, plan, ds);
@@ -1118,7 +1150,7 @@ void zmesh_reconcile_tick(struct zmeshd_state *st, uint64_t now_ms)
 
 			ds->state = ZMESH_SYNC_INFLIGHT;
 			rc = push_node_domain(st, &st->poll_host_api, nd, i,
-					      (zmesh_reconcile_dom_t)d, plan, ds);
+					      (zmesh_reconcile_dom_t)d, plan, sh, clear_ac);
 			node_touched = true;
 
 			if (rc == ZMESH_OK) {

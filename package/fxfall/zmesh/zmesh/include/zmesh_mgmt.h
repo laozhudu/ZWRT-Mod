@@ -148,6 +148,7 @@ struct zmesh_node_shadow {
 	uint64_t                offline_since_ms;
 	struct zmesh_dom_shadow dom[ZMESH_DOM_COUNT];
 	uint8_t                 poe_resets_24h;
+	bool                    ac_vaps_pushed; /* ZMesh-Ext ownership survives hash invalidation */
 	uint64_t                poe_window_start_ms;
 	uint64_t                poe_last_reset_ms;
 };
