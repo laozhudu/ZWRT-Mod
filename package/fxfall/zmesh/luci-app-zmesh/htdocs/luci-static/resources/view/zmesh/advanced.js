@@ -30,7 +30,7 @@ return view.extend({
 		var nodes = dash.nodes || [];
 		var protos = dash.protocols || {};
 		var isEnabled = !!cfg.enabled;
-		var isAgent = (isEnabled && dash.role === 'agent');
+		var isAgent = dash.fttr_agent || (isEnabled && dash.role === 'agent');
 		var disAttr = isAgent ? 'disabled' : null;
 
 		var cur11rMode = String(cfg.roam_11r_mode || cfg.roam_11r || (cfg.ieee80211r === false ? '0' : 'auto'));
@@ -496,15 +496,17 @@ return view.extend({
 				dom.content(diagHost, E('div', { 'class': 'zmesh-sub' }, _('Unable to fetch diagnostic summary (ensure zmeshd service is running).')));
 			});
 		}
-		loadDiagPanel();
+		if (!dash.fttr_agent)
+			loadDiagPanel();
 
 		return E('div', { 'class': 'zmesh-root' }, [
-			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+			(!isEnabled && !dash.fttr_agent) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
 				E('span', {}, _('Mesh is currently disabled (background daemon stopped). Advanced settings below can be pre-configured and will apply once “Enable Mesh” is enabled in Quick Setup.')),
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zmesh/quick') }, _('Go to Enable Mesh'))
 			]) : '',
 			isAgent ? E('div', { 'class': 'zmesh-banner' }, [
-				E('span', {}, _('Currently in Agent mode; roaming, schedule, and access control policies are synced by the controller.'))
+				E('span', {}, dash.fttr_agent ? _('This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller.') :
+					_('Currently in Agent mode; roaming, schedule, and access control policies are synced by the controller.'))
 			]) : '',
 			E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [
@@ -655,7 +657,7 @@ return view.extend({
 					])
 				])
 			]),
-			E('div', { 'class': 'zmesh-card' }, [
+			dash.fttr_agent ? '' : E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Protocol Diagnostics')),

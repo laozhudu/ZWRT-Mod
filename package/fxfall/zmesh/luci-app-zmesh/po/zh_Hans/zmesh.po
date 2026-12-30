@@ -1936,6 +1936,12 @@ msgstr "已重新启用 FTTR 自动纳管，zmesh-agent 将重新探测上级主
 msgid "FTTR Optical Cascade (Daisy-Chain)"
 msgstr "FTTR 光口级联（菊花链）"
 
+msgid "The downstream FTTR port is enabled. To use both optical links, enable FTTR Optical Cascade on this device in Quick Setup."
+msgstr "本机已启用 FTTR 下行光口。如需同时通过上行光口加入主光猫，请在本机的快速设置中开启「FTTR 光口级联（菊花链）」。"
+
+msgid "This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller."
+msgstr "本机通过 zmesh-agent 接入 FTTR。请在上级主光猫管理 Wi-Fi 和 Mesh 节点。"
+
 msgid "Allow this FTTR node to join an upstream ZWRT FTTR Master while serving downstream sub-ONTs (enables bridge STP loop protection)"
 msgstr "允许本 FTTR 设备在接入上级 ZWRT 主光猫的同时下挂子光猫（自动开启网桥 STP 防环保护）"
 

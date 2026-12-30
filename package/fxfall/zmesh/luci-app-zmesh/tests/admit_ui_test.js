@@ -1,5 +1,6 @@
 // The notice of view/zmesh/overview.js for a node the join gate refuses: which
-// nodes get one, that their names stay text, what the button sends.
+// nodes get one, that their names stay text, what the button sends. Also
+// verify the status and actions for bridged and adopted FTTR agents.
 // Run: node package/fxfall/zmesh/luci-app-zmesh/tests/admit_ui_test.js
 const fs = require('fs');
 const path = require('path');
@@ -20,10 +21,11 @@ const view = new Function('view', 'dom', 'poll', 'ui', 'api', 'floorplan', 'L', 
 Object.assign(view, { refresh() {}, syncTopoWrapUi() {}, renderRoamingEngineCard: () => '', renderGlobalClientsCard: () => '' });
 
 const walk = (n, f) => { if (Array.isArray(n)) n.forEach(k => walk(k, f)); else if (n && n.tag) { f(n); walk(n.kids, f); } };
-const render = nodes => {
-	const r = { btns: [], text: [], html: [] };
-	walk(view.renderContent({ enabled: true, role: 'controller', nodes }, null), n => {
+const render = (nodes, state = {}) => {
+	const r = { btns: [], actions: [], text: [], html: [] };
+	walk(view.renderContent({ enabled: true, role: 'controller', nodes, ...state }, null), n => {
 		if (n.tag === 'button' && n.kids === 'Allow to Join') r.btns.push(n);
+		if (n.tag === 'button') r.actions.push(n.kids);
 		if (Array.isArray(n.kids)) r.text.push(...n.kids.filter(k => typeof k === 'string'));
 		else if (typeof n.kids === 'string') r.html.push(n.kids);
 	});
@@ -41,6 +43,29 @@ const EVIL = '<img src=x onerror=alert(1)>', MAC = '02:00:00:00:00:81';
 	check(modal && modal.msg.includes(MAC) && sent === null, 'the button asks first');
 	await modal.ok();
 	check(sent && sent.cmd === 'admit_node' && sent.node_id === MAC, 'confirmed: admit_node for exactly this node');
+	const join = 'Join Controller as Agent (120s)', unbind = 'Unbind & Restore Standalone Router';
+	const agent = { role: 'agent', fttr_slave: true, service_running: true };
+	check(render([], agent).actions.includes(join), 'bridged agent with zmeshd keeps manual pairing');
+	check(render([]).actions.includes('Start Pairing (120s)'), 'controller keeps manual pairing');
+	const adopted = { ...agent, fttr_agent: true };
+	for (const enabled of [ false, true ]) {
+		r = render([], { ...adopted, enabled });
+		check(r.html.includes('Running · zmesh-agent'), 'FTTR agent is running with enabled=' + enabled);
+		check(!r.actions.includes(join) && r.actions.filter(s => s === unbind).length === 1,
+			'FTTR agent can unbind without a zmeshd pairing button, enabled=' + enabled);
+	}
+	r = render([], { ...adopted, service_running: false });
+	check(r.html.includes('Not running · zmesh-agent'), 'stopped FTTR agent is not starting zmeshd');
+	r = render([], { ...adopted, enabled: false, fttr_unbound: true, service_running: false });
+	check(r.actions.includes('Resume Automatic Join'), 'explicitly paused FTTR agent can resume');
+	check(render([], { ...agent, fttr_unbound: true, enabled: false }).actions.includes('Resume Automatic Join'),
+		'a bridged PON alone cannot hide resume after an unbind');
+	r = render([], { ...adopted, fttr_cascade_needed: true });
+	check(r.html.some(t => t.includes('FTTR Optical Cascade')), 'relay without cascade gets a hint');
+	check(!render([], adopted).html.some(t => t.includes('FTTR Optical Cascade')), 'no cascade hint for ordinary FTTR agents');
+	check(!render([ { node_id: MAC, need_admit: true } ], adopted).btns.length,
+		'a stale node list cannot offer controller-side admission after FTTR adoption');
+	check(render([], { enabled: false }).html.includes('Disabled'), 'disabled controller stays disabled');
 	writable = false;
 	check(render([ { node_id: MAC, need_admit: true } ]).btns[0].attr.disabled === 'disabled', 'read-only session: button disabled');
 	check(render([]).btns.length === 0, 'nothing without nodes');

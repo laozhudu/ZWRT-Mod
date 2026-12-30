@@ -16,6 +16,41 @@ return view.extend({
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
+		var fttrCascadeChk = E('input', { 'type': 'checkbox', 'checked': cfg.fttr_cascade === true ? 'checked' : null });
+		var cascadeRow = E('div', { 'class': 'zmesh-row' }, [
+			E('label', {}, _('FTTR Optical Cascade (Daisy-Chain)')),
+			E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+				fttrCascadeChk,
+				(' ' + _('Off by default (strict 1:N star). When on, a unit whose own FTTR port is active may still join over its PON uplink and keeps its local mini-OLT (daisy chain)'))
+			])
+		]);
+		if (dash.fttr_agent) {
+			var saveCascade = E('button', {
+				'type': 'button', 'class': 'zmesh-btn zmesh-btn-primary',
+				'disabled': L.hasViewPermission() ? null : 'disabled',
+				'click': function() {
+					saveCascade.setAttribute('disabled', 'disabled');
+					return api.saveQuick({ fttr_cascade: !!fttrCascadeChk.checked }).then(function(r) {
+						if (!r || !r.ok)
+							throw new Error(r && r.error || '');
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Saved')), 3000, 'notice');
+					}).catch(function(err) {
+						ui.addTimeLimitedNotification(null, E('p', {}, [ _('Save failed:'), ' ', String(err.message || err) ]), 4000, 'danger');
+					}).finally(function() { saveCascade.removeAttribute('disabled'); });
+				}
+			}, _('Save Settings'));
+			return E('div', { 'class': 'zmesh-root' }, [
+				E('div', { 'class': 'zmesh-banner' }, [
+					E('span', {}, _('This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller.')),
+					E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zmesh/overview') },
+						dash.fttr_unbound ? _('Resume Automatic Join') : _('Mesh Network Overview'))
+				]),
+				E('div', { 'class': 'zmesh-card' }, [
+					E('div', { 'class': 'zmesh-form' }, [ cascadeRow ]),
+					saveCascade
+				])
+			]);
+		}
 		var isAgent = (dash.role === 'agent' && (cfg.role === 'agent' || cfg.role === 'auto'));
 		var showTriband5gh = !!(dash.has_triband_5gh || (cfg.ssid_5gh && cfg.ssid_5gh.length > 0));
 
@@ -35,7 +70,6 @@ return view.extend({
 			E('option', { 'value': 'agent', 'selected': cfg.role === 'agent' ? 'selected' : null }, _('Agent Node'))
 		]);
 
-		var fttrCascadeChk = E('input', { 'type': 'checkbox', 'checked': cfg.fttr_cascade === true ? 'checked' : null });
 		var disabledHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': cfg.enabled ? 'display:none;' : '' }, [
 			E('span', {}, _('Mesh is currently disabled: saving will stop all Mesh daemon processes (zmeshd), using no resources and leaving native Wi-Fi/WPS untouched. Check “Enable Mesh” and save to start.'))
 		]);
@@ -380,13 +414,7 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Enable Mesh')), enInput ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Mesh Architecture')), archSel ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Node Role')), roleSel ]),
-					E('div', { 'class': 'zmesh-row' }, [
-						E('label', {}, _('FTTR Optical Cascade (Daisy-Chain)')),
-						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
-							fttrCascadeChk,
-							(' ' + _('Off by default (strict 1:N star). When on, a unit whose own FTTR port is active may still join over its PON uplink and keeps its local mini-OLT (daisy chain)'))
-						])
-					])
+					cascadeRow
 				])
 			]),
 			E('div', { 'class': 'zmesh-card' }, [

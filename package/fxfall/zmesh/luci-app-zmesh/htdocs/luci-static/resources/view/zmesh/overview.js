@@ -1524,14 +1524,18 @@ return view.extend({
 		var self = this;
 		var d = data || {};
 		var caps = d.wpad_caps || {};
-		var isEnabled = !!d.enabled;
+		var fttrAgent = !!d.fttr_agent;
+		var isEnabled = !!d.enabled && !fttrAgent;
 		var isAgent = (isEnabled && d.role === 'agent');
+		var serviceLabel = fttrAgent ?
+			((d.fttr_unbound ? _('Disabled') : (d.service_running ? _('Running') : _('Not running'))) + ' · zmesh-agent') :
+			(isEnabled ? ((d.service_running ? _('Running') : _('Starting')) + ' · ' + api.roleLabel(d.role)) : _('Disabled'));
 		var isUncfg = false;
 		var pairRem = isEnabled ? Number(d.pair_remaining || 0) : 0;
 		self.pairRemainLocal = pairRem;
 
-		var ctrlUrl = isAgent ? api.formatControllerUrl(d.controller_ip) : '';
-		var nodes = Array.isArray(d.nodes) ? d.nodes : [];
+		var ctrlUrl = (isAgent || fttrAgent) ? api.formatControllerUrl(d.controller_ip) : '';
+		var nodes = !fttrAgent && Array.isArray(d.nodes) ? d.nodes : [];
 		var neighbors = Array.isArray(d.discovered_neighbors) ? d.discovered_neighbors : [];
 		var rogueAlerts = Array.isArray(d.rogue_dhcp_alerts) ? d.rogue_dhcp_alerts : [];
 		var hasAnyLedCap = nodes.some(function(n) {
@@ -1620,8 +1624,9 @@ return view.extend({
 		};
 
 		return E('div', { 'class': 'zmesh-root' }, [
-			(d.fttr_unbound && !d.fttr_slave && !d.wired_slave) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, _('Automatic joining is paused, because this device was unbound from the FTTR master or Mesh was switched off here. To allow it again, click “Resume Automatic Join”, switch Mesh from off to on in Quick Setup, or save Quick Setup with Mesh on and “Agent Node” as the node role.')),
+			d.fttr_unbound ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, fttrAgent ? _('FTTR automatic adoption is paused after a manual unbind or after Mesh was switched off here. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master.') :
+					_('Automatic joining is paused, because this device was unbound from the FTTR master or Mesh was switched off here. To allow it again, click “Resume Automatic Join”, switch Mesh from off to on in Quick Setup, or save Quick Setup with Mesh on and “Agent Node” as the node role.')),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 					E('button', {
 						'type': 'button',
@@ -1629,6 +1634,11 @@ return view.extend({
 						'click': rejoinClick
 					}, _('Resume Automatic Join'))
 				])
+			]) : '',
+
+			d.fttr_cascade_needed ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, _('The downstream FTTR port is enabled. To use both optical links, enable FTTR Optical Cascade on this device in Quick Setup.')),
+				E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zmesh/quick') }, _('FTTR Optical Cascade (Daisy-Chain)'))
 			]) : '',
 
 			(d.wired_slave && !d.fttr_slave && !isAgent) ? E('div', { 'class': 'zmesh-banner' }, [
@@ -1642,9 +1652,10 @@ return view.extend({
 				])
 			]) : '',
 
-			(d.fttr_slave && !isAgent) ? E('div', { 'class': 'zmesh-banner' }, [
+			(fttrAgent || (d.fttr_slave && !isAgent)) ? E('div', { 'class': 'zmesh-banner' }, [
 				E('span', {}, _('This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption until, on this device, Mesh is switched from off to on in Quick Setup, Quick Setup is saved with Mesh on and “Agent Node” as the node role, or “Resume Automatic Join” is clicked. The WPS button does not lift it.')),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+					ctrlUrl ? E('a', { 'class': 'zmesh-btn', 'href': ctrlUrl }, _('Open Controller Web UI')) : '',
 					E('button', {
 						'type': 'button',
 						'class': 'zmesh-btn zmesh-btn-danger',
@@ -1740,7 +1751,8 @@ return view.extend({
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Mesh Network Overview')),
-						E('div', { 'class': 'zmesh-sub' }, (_('Topology Mode:') + ' ') + api.archLabel(d.arch_mode) + (' ' + _('· Supports wired/wireless backhaul and button pairing for compatible nodes')))
+						E('div', { 'class': 'zmesh-sub' }, fttrAgent ? _('This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller.') :
+							(_('Topology Mode:') + ' ') + api.archLabel(d.arch_mode) + (' ' + _('· Supports wired/wireless backhaul and button pairing for compatible nodes')))
 					]),
 					(isEnabled && !isAgent && !isUncfg) ? E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 						hasAnyLedCap ? E('button', {
@@ -1782,7 +1794,7 @@ return view.extend({
 				E('div', { 'class': 'zmesh-stats' }, [
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Status / Role')),
-						E('div', { 'class': 'zmesh-stat-v' }, isEnabled ? ((d.service_running ? _('Running') : _('Starting')) + ' · ' + api.roleLabel(d.role)) : _('Disabled'))
+						E('div', { 'class': 'zmesh-stat-v' }, serviceLabel)
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Primary Wi-Fi (SSID)')),
@@ -1793,16 +1805,16 @@ return view.extend({
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Online Nodes')),
-						E('div', { 'class': 'zmesh-stat-v' }, String(isEnabled ? (d.online_nodes || (d.service_running ? 1 : 0)) : 0) + (' ' + _('units')))
+						E('div', { 'class': 'zmesh-stat-v' }, fttrAgent ? '-' : String(isEnabled ? (d.online_nodes || (d.service_running ? 1 : 0)) : 0) + (' ' + _('units')))
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Online Clients')),
-						E('div', { 'class': 'zmesh-stat-v' }, String(isEnabled ? (d.total_clients || 0) : 0) + (' ' + _('units'))),
+						E('div', { 'class': 'zmesh-stat-v' }, fttrAgent ? '-' : String(isEnabled ? (d.total_clients || 0) : 0) + (' ' + _('units'))),
 						(isEnabled && d.total_clients > 0) ? E('div', { 'class': 'zmesh-sub', 'style': 'font-size:11.5px;margin-top:2px;' },
 							'5G/MLO ' + sum5gMlo + ' · 2.4G ' + sum2g +
 							(csum.wifi_unknown ? (' · Wi-Fi ' + csum.wifi_unknown) : '') + (' ' + _('· Wired') + ' ') + sumWired) : ''
 					]),
-					d.ac_overview ? E('div', { 'class': 'zmesh-stat' }, [
+					d.ac_overview && !fttrAgent ? E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('AC 6-Domain & VLAN Convergence')),
 						E('div', { 'class': 'zmesh-stat-v' }, [
 							String((d.ac_overview.uci_profiles || []).length) + ' ' + _('SSIDs') + ' · ' +

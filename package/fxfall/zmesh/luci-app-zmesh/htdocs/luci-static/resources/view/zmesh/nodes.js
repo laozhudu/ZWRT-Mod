@@ -951,6 +951,13 @@ return view.extend({
 	renderBody: function(res, container) {
 		var self = this;
 		var dash = res[0] || {};
+		if (dash.fttr_agent)
+			return E('div', { 'class': 'zmesh-root' }, [
+				E('div', { 'class': 'zmesh-banner' }, [
+					E('span', {}, _('This FTTR node uses zmesh-agent. Manage Wi-Fi and Mesh nodes on the upstream controller.')),
+					E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zmesh/overview') }, _('Mesh Network Overview'))
+				])
+			]);
 		var cfg = res[1] || {};
 		var ac = res[2] || {};
 		var overrides = cfg.overrides || {};

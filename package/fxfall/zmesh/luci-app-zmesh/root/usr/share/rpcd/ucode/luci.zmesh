@@ -401,15 +401,18 @@ function is_wired_slave_local() {
 	return !!(nuci.load('network') && nuci.get('network', 'lan', 'mesh_wired'));
 }
 
+/* Match zmesh-agent's read_mesh_option(): an explicit 0 wins over the
+ * legacy setting. The zmeshd.init adoption mark is zmesh-only. */
+function agent_flag(uci, option) {
+	return (uci.get('zmesh', 'global', option) ?? uci.get('zte_mesh', 'global', option)) == '1';
+}
+
 function user_disabled_set(uci_z) {
 	const cdir = getenv('ZMESH_UCI_CONFDIR');
 	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
 	if (!uci_z)
 		uci.load('zmesh');
-	if (uci.get('zmesh', 'global', 'user_disabled') == '1')
-		return true;
-	const zu = cdir ? cursor(cdir) : cursor();
-	return !!(zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') == '1');
+	return agent_flag(uci, 'user_disabled');
 }
 
 /*
@@ -495,6 +498,10 @@ function resume_zmesh_agent() {
  */
 function ensure_zmesh_agent() {
 	system('pidof zmesh-agent >/dev/null 2>&1 || /etc/init.d/zmesh-agent start >/dev/null 2>&1');
+}
+
+function agent_running() {
+	return system('pidof zmesh-agent >/dev/null 2>&1') == 0;
 }
 
 function call_ctl(args) {
@@ -3444,7 +3451,13 @@ const methods = {
 			uci.load('zmesh');
 			const g = uci.get_all('zmesh', 'global') || {};
 			const cfg_en = (g.enabled == '1');
-			const st_r = call_ctl([ 'dashboard' ]);
+			/* zmeshd.init stops zmeshd on the adoption mark, even when
+			 * enabled=1. A bridged PON alone does not stop it. */
+			const fttr_agent = g.fttr_slave == '1';
+			const local_mesh = cfg_en && !fttr_agent;
+			const fttr_slave = is_fttr_slave_local(uci);
+			const paused = user_disabled_set(uci);
+			const st_r = fttr_agent ? { ok: false, daemon_online: false } : call_ctl([ 'dashboard' ]);
 			const nd_r = st_r.daemon_online ? call_ctl([ 'nodes' ]) : { ok: false };
 			const mod_r = st_r.daemon_online ? call_ctl([ 'modules' ]) : { ok: false };
 			const live = st_r.ok ? (st_r.result || {}) : {};
@@ -3455,7 +3468,7 @@ const methods = {
 			const acl_list = read_acl_list(g);
 			const lldp = probe_lldp();
 
-			const topo = cfg_en
+			const topo = local_mesh
 				? build_topology_nodes(uci, g, live, raw_nodes, acl_mode, acl_list)
 				: {
 					nodes: [],
@@ -3523,9 +3536,12 @@ const methods = {
 
 			return {
 				enabled: cfg_en,
-				fttr_unbound: user_disabled_set(uci),
-				service_running: st_r.daemon_online,
-				role: topo.local_role || canonical_role(live.role || g.role || 'controller'),
+				fttr_unbound: paused,
+				fttr_agent,
+				fttr_cascade_needed: fttr_slave && (fttr_agent || canonical_role(g.role) == 'agent') &&
+					!agent_flag(uci, 'fttr_cascade') && uci.get('zte_fttr', 'global', 'enabled') == '1',
+				service_running: fttr_agent ? !paused && !agent_flag(uci, 'agent_disabled') && agent_running() : st_r.daemon_online,
+				role: fttr_agent ? 'agent' : (topo.local_role || canonical_role(live.role || g.role || 'controller')),
 				role_cfg: canonical_role(g.role || 'controller'),
 				arch_mode: arch,
 				onboard_state: g.onboard_state || (cfg_en ? 'standalone' : 'unconfigured'),
@@ -3584,7 +3600,7 @@ const methods = {
 				fttr: topo.fttr,
 				protocols: build_protocols_info(g, mods, profs, topo.has_local_wifi, lldp.ready),
 				roam_engine: (() => {
-					const re = cfg_en ? call_ctl([ 'roam-status' ]) : { ok: false };
+					const re = local_mesh ? call_ctl([ 'roam-status' ]) : { ok: false };
 					if (re.ok && type(re.result) == 'object')
 						return re.result;
 					const rt = read_json_file('/var/run/zmesh/ft_runtime.json') || {};
@@ -3616,10 +3632,10 @@ const methods = {
 					last_ts_ms: +(raw_rs.last_ts_ms || 0)
 				},
 				wpad_caps: probe_wpad_caps(),
-				fttr_slave: is_fttr_slave_local(uci),
+				fttr_slave,
 				wired_slave: is_wired_slave_local(),
-				fttr_user_disabled: user_disabled_set(uci),
-				nodes: cfg_en ? nodes : []
+				fttr_user_disabled: paused,
+				nodes
 			};
 		}
 	},
@@ -3744,7 +3760,7 @@ const methods = {
 				arch_mode: (g.arch_mode in VALID_ARCH_MODES) ? g.arch_mode : 'zmesh_hybrid',
 				role: canonical_role(g.role || 'controller'),
 				onboard_state: g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
-				fttr_cascade: g.fttr_cascade == '1',
+				fttr_cascade: agent_flag(uci, 'fttr_cascade'),
 				wps_gate_1905: g.wps_gate_1905 != '0',
 				ssid: ssid_base,
 				key: key_val,
@@ -3987,6 +4003,24 @@ const methods = {
 		args: { payload: {} },
 		call: function(req) {
 			const p = (type(req.args?.payload) == 'object') ? req.args.payload : {};
+			const uci = cursor();
+			uci.load('zmesh');
+			/* FTTR adoption may have changed since Quick Setup was opened.
+			 * Never apply a full Mesh form to an adopted node, or vice versa. */
+			const fttr_agent = uci.get('zmesh', 'global', 'fttr_slave') == '1';
+			const cascade_only = length(keys(p)) == 1 && type(p.fttr_cascade) == 'bool';
+			if (fttr_agent != cascade_only)
+				return { ok: false, error: 'FTTR 纳管状态已变化，请刷新快速设置后重试' };
+			if (fttr_agent) {
+				if (agent_flag(uci, 'fttr_cascade') != p.fttr_cascade) {
+					if (!uci.set('zmesh', 'global', 'fttr_cascade', p.fttr_cascade ? '1' : '0') ||
+					    !uci.commit('zmesh'))
+						return { ok: false, error: 'FTTR 光口级联设置保存失败' };
+					if (!user_disabled_set(uci) && !agent_flag(uci, 'agent_disabled'))
+						kick_zmesh_agent();
+				}
+				return { ok: true };
+			}
 			const want_en = !!p.enabled;
 			const arch = (p.arch_mode in VALID_ARCH_MODES) ? p.arch_mode : 'zmesh_hybrid';
 			let role = canonical_role(p.role || 'controller');
@@ -4096,8 +4130,6 @@ const methods = {
 				}
 			}
 
-			const uci = cursor();
-			uci.load('zmesh');
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
 			if (p.band_5g_disabled && want_en &&
@@ -4859,6 +4891,8 @@ const methods = {
 			const target_pre = lc(trim('' + (p.node_id || p.target || p.al_mac || '')));
 			const local_fttr_unbind = (cmd == 'leave_cluster' || cmd == 'unbind') &&
 				length(target_pre) == 0 && (is_fttr_slave_local(uci) || is_wired_slave_local());
+			if (g.fttr_slave == '1' && cmd in [ 'wps_press', 'open_pair', 'stop_pair' ])
+				return { ok: false, error: 'FTTR 从光猫经光纤自动接入，无需在这里配对。使用下行光口时请在快速设置中开启 FTTR 光口级联。' };
 			if (!mesh_cfg_enabled() && !local_fttr_unbind)
 				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
 
