@@ -124,14 +124,15 @@ configure() { # [command to run on .config first]
 }
 
 expected_packages() {
-	echo kmod-nnp nnp-firmware zte-pon-tools fwupdate luci-app-fwupdate
+	echo kmod-nnp nnp-firmware zte-pon-tools luci-app-zte-pon fwupdate luci-app-fwupdate
 	case "$FW_ID" in
 		g7615av5-*) echo kmod-mt7915e kmod-mt7916-firmware ;;
 		g100p-*) echo kmod-mt7996e kmod-mt7990-firmware uboot-envtools ;;
 		f7005mv3-*) return 0 ;;
 		*) die "unknown package $FW_ID" ;;
 	esac
-	echo kmod-zte-nnp-wed zte-fttrd zmeshd zmesh-agent zmesh-ctl luci-app-zmesh
+	echo kmod-zte-nnp-wed zte-wlan-caldata wpad-openssl zte-fttrd luci-app-zte-fttr
+	echo zmeshd zmesh-agent zmesh-ctl zmesh-backhaul luci-app-zmesh
 }
 
 # defconfig silently replaces a device it does not know with another one
