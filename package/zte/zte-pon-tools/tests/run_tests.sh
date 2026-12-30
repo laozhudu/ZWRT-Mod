@@ -97,6 +97,12 @@ if [ "$host_os" = "Linux" ]; then
 	"$tmp/test_ponctl_nnp" "$tmp/pon_status"
 
 	"$CC" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+		-I"$tmp/include" -I"$src" -o "$tmp/test_flow_limit" \
+		"$here/test_flow_limit.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
+		"$src/omci_flow.c" -lm
+	"$tmp/test_flow_limit"
+
+	"$CC" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
 		-I"$tmp/include" -I"$src" -o "$tmp/test_olt_reboot" \
 		"$here/test_olt_reboot.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
 		"$src/omci_flow.c" -lm
@@ -128,6 +134,10 @@ else
 	done
 	if [ -n "$cross_cc" ]; then
 		STAGING_DIR="$repo_root/staging_dir" "$cross_cc" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+			-I"$tmp/include" -I"$src" -o "$tmp/test_flow_limit.aarch64" \
+			"$here/test_flow_limit.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
+			"$src/omci_flow.c" -lm
+		STAGING_DIR="$repo_root/staging_dir" "$cross_cc" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
 			-I"$tmp/include" -I"$src" -o "$tmp/test_olt_reboot.aarch64" \
 			"$here/test_olt_reboot.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
 			"$src/omci_flow.c" -lm
@@ -151,7 +161,7 @@ else
 			"$here/test_epon_reset.c" "$src/uci_cfg.c" "$src/omci_mib.c" \
 			"$src/omci_flow.c" "$src/epon_oam.c" "$src/pon_peers.c" \
 			"$src/fttr_event.c" -lubus -lubox -lm
-		echo "PASS: cross-compile Linux-only tests (test_olt_reboot, test_mgmt_vlan, test_epon_reset)"
+		echo "PASS: cross-compile Linux-only tests (test_flow_limit, test_olt_reboot, test_mgmt_vlan, test_epon_reset)"
 	else
 		echo "SKIP: Linux-only tests (adjtimex / -Wl,--wrap=ioctl) on $host_os"
 	fi
