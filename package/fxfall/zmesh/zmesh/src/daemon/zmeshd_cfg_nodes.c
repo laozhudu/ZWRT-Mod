@@ -221,7 +221,8 @@ static void fh_bss_set(struct zmesh_host_bss *b, const char *ssid,
 		       const char *pass, uint8_t akm, uint8_t kind)
 {
 	memset(b, 0, sizeof(*b));
-	(void)snprintf(b->ssid, sizeof(b->ssid), "%.32s", ssid ? ssid : "");
+	if (ssid)
+		memcpy(b->ssid, ssid, strnlen(ssid, sizeof(b->ssid) - 1U));
 	/* An open BSS holds no key: split-band 5G could inherit the 2.4G one */
 	if (pass && (akm & ZMESH_AKM_OPEN) == 0U)
 		(void)snprintf(b->passphrase, sizeof(b->passphrase), "%.64s", pass);
@@ -1369,10 +1370,12 @@ ZMESHD_FUNC void set_node_cred(struct zmeshd_state *st,
 	st->creds[free_idx].cred.port = port ? port : 80U;
 	(void)snprintf(st->creds[free_idx].cred.username,
 		       sizeof(st->creds[free_idx].cred.username),
-		       "%s", (user && user[0]) ? user : st->default_user);
+		       "%.*s", (int)sizeof(st->creds[free_idx].cred.username) - 1,
+		       (user && user[0]) ? user : st->default_user);
 	(void)snprintf(st->creds[free_idx].cred.password,
 		       sizeof(st->creds[free_idx].cred.password),
-		       "%s", pass ? pass : st->default_pass);
+		       "%.*s", (int)sizeof(st->creds[free_idx].cred.password) - 1,
+		       pass ? pass : st->default_pass);
 	st->creds[free_idx].cred.has_explicit = true;
 }
 
