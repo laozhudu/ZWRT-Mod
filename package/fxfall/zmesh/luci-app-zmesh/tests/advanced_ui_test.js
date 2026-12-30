@@ -7,6 +7,7 @@ const src = fs.readFileSync(path.join(__dirname, '../htdocs/luci-static/resource
 let sent;
 const api = {
 	pill() {},
+	ftRuntimePill() {},
 	saveAdvanced(p) { sent = JSON.parse(JSON.stringify(p)); return Promise.resolve({ ok: true }); }
 };
 function E(tag, attr = {}, kids) {
