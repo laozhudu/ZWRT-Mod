@@ -1,0 +1,560 @@
+name: Build NNP test images
+run-name: "NNP ${{ inputs.packages }} from ${{ inputs.ref }} (no release)"
+
+# Only the six Mod editions listed in .github/firmware/packages.tsv are
+# eligible here. This branch never creates release tags or publishes images.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'nnp-integration or the exact SHA running this workflow'
+        required: true
+        default: nnp-integration
+        type: string
+      packages:
+        description: 'NNP test packages, e.g. "g7615av5 g100p-lite f7005mv3" or "all"'
+        required: true
+        default: all
+        type: string
+      config_only:
+        description: 'Only expand and upload the .config of every package (minutes, builds nothing)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# One run at a time: they share the caches and the 20 jobs of the account
+concurrency:
+  group: firmware-build-nnp
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FW_SRC: ${{ github.workspace }}/zwrt
+  FW_OUT: ${{ github.workspace }}/out
+  FW_WINBOX: ${{ github.workspace }}/winbox
+  WINBOX_REPO: LianZiZhou/luci-theme-winbox
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      revision: ${{ steps.source.outputs.revision }}
+      toolchain-key: ${{ steps.source.outputs.toolchain-key }}
+      matrix: ${{ steps.packages.outputs.matrix }}
+      av5-sha: ${{ steps.packages.outputs.av5-sha }}
+      winbox-sha: ${{ steps.packages.outputs.winbox-sha }}
+    steps:
+      # The helper scripts come from the workflow's own commit, which must match the build source
+      - name: Check out the helper scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          sparse-checkout: .github/firmware
+          persist-credentials: false
+
+      - name: Check out the source with its history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: zwrt
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Resolve the version and the toolchain key
+        id: source
+        env:
+          FW_UPSTREAM: https://github.com/fxfall/ZWRT
+        run: |
+          commit=$(git -C zwrt rev-parse HEAD)
+          [[ $GITHUB_REF == refs/heads/nnp-integration && $commit == "$GITHUB_SHA" ]] ||
+            { echo "::error::Choose the workflow commit on nnp-integration"; exit 1; }
+          grep -Fq -- '-squashfs-sysupgrade-nnp.bin' zwrt/package/utils/fwupdate/files/fwupdate.uc
+          test -f zwrt/package/kernel/nnp/Makefile
+          test -f zwrt/package/firmware/zte/LICENSE.nnp-firmware
+          test ! -e zwrt/package/firmware/zte/flies
+          test ! -e zwrt/AGENTS.md
+          revision=$(bash ci/.github/firmware/build.sh revision)
+          [[ $revision =~ ^r[0-9]+(\+[0-9]+)?-[0-9a-f]{10}$ ]] || { echo "::error::Unexpected version '$revision'"; exit 1; }
+          # Everything host tools and toolchain are built from. The runner image version is
+          # left out on purpose: the tools are linked against its libc, which stays 24.04.
+          key=$({
+            cd zwrt
+            git rev-parse HEAD:tools HEAD:toolchain HEAD:include HEAD:config HEAD:rules.mk HEAD:Makefile \
+              HEAD:target/linux/generic HEAD:target/linux/zte/zx279133/target.mk
+            grep '^KERNEL_PATCHVER' target/linux/zte/Makefile
+            echo ubuntu-24.04
+          } | sha256sum | cut -c1-16)
+          {
+            echo "commit=$commit"
+            echo "revision=$revision"
+            echo "toolchain-key=$key"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: List the packages
+        id: packages
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          OWNER: ${{ github.repository_owner }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+          REVISION: ${{ steps.source.outputs.revision }}
+        run: |
+          bash ci/.github/firmware/matrix.sh zwrt "$PACKAGES" > packages.txt
+          head_of() { git ls-remote "https://github.com/$1" "${2:-HEAD}" | cut -f1 | head -n1; }
+          # Every job of this run uses these commits, even if a repository moves on meanwhile
+          declare -A sha=()
+          for repo in $(cut -f4 packages.txt | sort -u | grep -v '^-$') ZWRT-G7615AV5; do
+            sha[$repo]=$(head_of "$OWNER/$repo" refs/heads/main)
+            test -n "${sha[$repo]}"
+          done
+          winbox=$(head_of "$WINBOX_REPO")
+          test -n "$winbox"
+          include=$(while IFS=$'\t' read -r id kind profile repo image; do
+            [ "$repo" != - ] || repo=
+            jq -cn --arg id "$id" --arg kind "$kind" --arg profile "$profile" --arg repo "$repo" \
+              --arg sha "${repo:+${sha[$repo]}}" --arg image "$image" '$ARGS.named'
+          done < packages.txt | jq -cs .)
+          {
+            echo "matrix=$include"
+            echo "av5-sha=${sha[ZWRT-G7615AV5]}"
+            echo "winbox-sha=$winbox"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### $(wc -l < packages.txt) packages from \`${COMMIT:0:10}\`, version \`$REVISION\`"
+            echo
+            echo "| Package | Device profile | Recipe | Images |"
+            echo "| :--- | :--- | :--- | :--- |"
+            while IFS=$'\t' read -r id kind profile repo image; do
+              case $image in
+              flash) image=sysupgrade ;;
+              ram) image='RAM image only' ;;
+              blob) image='RAM image only (the flash image needs vendor files that are not in the source)' ;;
+              esac
+              [ "$kind" = own ] && recipe="$repo \`${sha[$repo]:0:10}\`" || recipe='repository default'
+              echo "| $id | $profile | $recipe | $image |"
+            done < packages.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    name: Prepare the shared caches
+    needs: plan
+    if: ${{ !inputs.config_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      FW_ID: g7615av5-full
+      FW_TOOLKIT: ${{ github.workspace }}/toolkit
+      FW_REVISION: ${{ needs.plan.outputs.revision }}
+      TOOLCHAIN_KEY: nnp1-toolchain-${{ needs.plan.outputs.toolchain-key }}
+      CCACHE_KEY: nnp1-ccache-${{ needs.plan.outputs.toolchain-key }}-${{ needs.plan.outputs.commit }}
+    outputs:
+      dl-key: ${{ steps.dl-key.outputs.key || steps.dl.outputs.cache-matched-key }}
+    steps:
+      - name: Check out the helper scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          sparse-checkout: .github/firmware
+          persist-credentials: false
+
+      - name: Look up the toolchain
+        id: toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/toolchain-*
+          key: nnp1-toolchain-${{ needs.plan.outputs.toolchain-key }}
+          lookup-only: true
+
+      - name: Look up the ccache of this commit
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/.ccache
+          key: ${{ env.CCACHE_KEY }}
+          lookup-only: true
+
+      # The key is made from the file list, so only the prefix can match: the newest one
+      - name: Look up the downloads
+        id: dl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/dl
+          key: nnp1-dl-newest
+          restore-keys: nnp1-dl-
+          lookup-only: true
+
+      # Nothing below runs when all three are there already
+      - name: Decide what is missing
+        id: need
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outputs.cache-hit }}
+          CCACHE: ${{ steps.ccache.outputs.cache-hit }}
+          DL: ${{ steps.dl.outputs.cache-matched-key }}
+        run: |
+          {
+            echo "### Shared caches before this run"
+            echo "- Toolchain: ${TOOLCHAIN:-false}"
+            echo "- ccache of this commit: ${CCACHE:-false}"
+            echo "- Downloads: ${DL:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$TOOLCHAIN" != true ] || [ "$CCACHE" != true ] || [ -z "$DL" ]; then
+            echo "work=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the source
+        if: steps.need.outputs.work
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          path: zwrt
+          persist-credentials: false
+
+      - name: Check out the G7615AV5 recipe
+        if: steps.need.outputs.work
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/ZWRT-G7615AV5
+          ref: ${{ needs.plan.outputs.av5-sha }}
+          path: toolkit
+          sparse-checkout: |
+            files
+            files-full
+            files-lite
+            scripts
+            tools
+          persist-credentials: false
+
+      - name: Check out the WinBox theme
+        if: steps.need.outputs.work
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.WINBOX_REPO }}
+          ref: ${{ needs.plan.outputs.winbox-sha }}
+          path: winbox
+          persist-credentials: false
+
+      - name: Set up the runner
+        if: steps.need.outputs.work
+        # A stuck package install must not hold the shared build queue for six hours.
+        timeout-minutes: 35
+        env:
+          FW_RUNNER: ${{ runner.environment }}
+        run: bash ci/.github/firmware/build.sh setup
+
+      - name: Restore the toolchain
+        if: steps.need.outputs.work && steps.toolchain.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/toolchain-*
+          key: ${{ env.TOOLCHAIN_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Restore the downloads
+        if: steps.need.outputs.work && steps.dl.outputs.cache-matched-key
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/dl
+          key: ${{ steps.dl.outputs.cache-matched-key }}
+
+      # An older commit's ccache is a good start
+      - name: Restore the ccache
+        if: steps.need.outputs.work
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/.ccache
+          key: ${{ env.CCACHE_KEY }}
+          restore-keys: nnp1-ccache-${{ needs.plan.outputs.toolchain-key }}-
+
+      - name: Expand the configuration for all devices
+        if: steps.need.outputs.work
+        run: bash ci/.github/firmware/build.sh base-config
+
+      - name: Download the sources
+        id: dl-key
+        if: steps.need.outputs.work
+        working-directory: zwrt
+        env:
+          RESTORED: ${{ steps.dl.outputs.cache-matched-key }}
+        run: |
+          # Old versions pile up in a cache that is always carried on: start again at 2.5 GB
+          [ "$(du -sm dl 2>/dev/null | cut -f1)" -lt 2500 ] 2>/dev/null || rm -rf dl
+          # "make download" also succeeds when a source is missing. Every package job would then
+          # fail on it an hour later, so try again and stop here if it stays missing.
+          for try in 1 2 3; do
+            make download -j8 BUILD_LOG=1 2>&1 | tee "$RUNNER_TEMP/download.log"
+            missing=$(grep -oE 'ERROR: .* failed to build' "$RUNNER_TEMP/download.log" | sort -u) || true
+            [ -n "$missing" ] || break
+            echo "::warning::Download attempt $try failed: ${missing//$'\n'/; }"
+            [ "$try" = 3 ] || sleep 30
+          done
+          [ -z "$missing" ] || { echo "::error::Sources could not be downloaded"; exit 1; }
+          key=nnp1-dl-$(find dl -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -c1-16)
+          du -sh dl
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          [ "$key" = "$RESTORED" ] || echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save the downloads
+        if: steps.dl-key.outputs.changed
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/dl
+          key: ${{ steps.dl-key.outputs.key }}
+
+      - name: Build host tools, toolchain and kernel
+        id: tools
+        if: steps.need.outputs.work && !(steps.toolchain.outputs.cache-hit == 'true' && steps.ccache.outputs.cache-hit == 'true')
+        run: |
+          # The checkout is newer than the stamps in the cache; the key says the inputs are equal
+          touch -c zwrt/staging_dir/host/stamp/.tools_compile_* zwrt/staging_dir/toolchain-*/stamp/.toolchain_compile
+          bash ci/.github/firmware/build.sh base-tools
+          df -h /
+
+      - name: Save the toolchain
+        if: steps.tools.outcome == 'success' && steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/toolchain-*
+          key: ${{ env.TOOLCHAIN_KEY }}
+
+      # Only a head start: the packages also build without it
+      - name: Compile the packages of all devices
+        id: warm
+        if: steps.tools.outcome == 'success' && steps.ccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 240
+        run: bash ci/.github/firmware/build.sh base-warm
+
+      - name: Show the cache statistics
+        if: ${{ !cancelled() && steps.warm.outcome != 'skipped' }}
+        working-directory: zwrt
+        run: |
+          {
+            echo "### Shared caches after this run"
+            echo '```'
+            CCACHE_DIR=$PWD/.ccache staging_dir/host/bin/ccache -s
+            du -sh .ccache dl staging_dir/host staging_dir/toolchain-*
+            df -h /
+            echo '```'
+            if [ -s logs/package/error.txt ]; then
+              echo "Packages that did not compile here:"
+              echo '```'
+              cat logs/package/error.txt
+              echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the ccache
+        if: steps.warm.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/.ccache
+          key: ${{ env.CCACHE_KEY }}
+
+      - name: Upload the logs
+        if: failure() || steps.warm.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-prepare-${{ github.run_attempt }}
+          path: |
+            zwrt/.config
+            zwrt/logs/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.id }}
+    needs: [plan, prepare]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.config_only || needs.prepare.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      # The account has 20 jobs at a time; leave some for the other workflows
+      max-parallel: 18
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      FW_ID: ${{ matrix.id }}
+      FW_PROFILE: ${{ matrix.profile }}
+      FW_TOOLKIT: ${{ matrix.repo && format('{0}/toolkit', github.workspace) || '' }}
+      FW_REVISION: ${{ needs.plan.outputs.revision }}
+    steps:
+      - name: Check out the helper scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          sparse-checkout: .github/firmware
+          persist-credentials: false
+
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          path: zwrt
+          persist-credentials: false
+
+      - name: Check out the device repository
+        if: matrix.repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: toolkit
+          # Leaves out the released images in firmware/
+          sparse-checkout: |
+            files
+            files-full
+            files-lite
+            scripts
+            tools
+          persist-credentials: false
+
+      - name: Check out the WinBox theme
+        if: matrix.repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.WINBOX_REPO }}
+          ref: ${{ needs.plan.outputs.winbox-sha }}
+          path: winbox
+          persist-credentials: false
+
+      - name: Set up the runner
+        timeout-minutes: 35
+        env:
+          FW_RUNNER: ${{ runner.environment }}
+        run: bash ci/.github/firmware/build.sh setup
+
+      - name: Expand the configuration
+        if: inputs.config_only
+        run: bash ci/.github/firmware/build.sh config
+
+      # Without the toolchain every job would spend most of an hour building its own
+      - name: Restore the toolchain
+        if: ${{ !inputs.config_only }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/toolchain-*
+          key: nnp1-toolchain-${{ needs.plan.outputs.toolchain-key }}
+          fail-on-cache-miss: true
+
+      - name: Restore the downloads
+        if: ${{ !inputs.config_only }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/dl
+          key: ${{ needs.prepare.outputs.dl-key }}
+
+      - name: Restore the ccache
+        id: ccache
+        if: ${{ !inputs.config_only }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zwrt/.ccache
+          key: nnp1-ccache-${{ needs.plan.outputs.toolchain-key }}-${{ needs.plan.outputs.commit }}
+          restore-keys: nnp1-ccache-${{ needs.plan.outputs.toolchain-key }}-
+
+      - name: Build
+        id: build
+        if: ${{ !inputs.config_only }}
+        run: |
+          touch zwrt/staging_dir/host/stamp/.tools_compile_* zwrt/staging_dir/toolchain-*/stamp/.toolchain_compile
+          CCACHE_DIR=$FW_SRC/.ccache "$FW_SRC/staging_dir/host/bin/ccache" -z
+          bash ci/.github/firmware/build.sh build
+
+      - name: Summarize
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        env:
+          OUTCOME: ${{ steps.build.outcome }}
+          CCACHE_KEY: ${{ steps.ccache.outputs.cache-matched-key }}
+        run: |
+          {
+            echo "### $FW_ID: $OUTCOME"
+            echo '```'
+            if [ "$OUTCOME" = success ]; then
+              cat "out/$FW_ID.build-info.txt"
+              echo
+              cat out/SHA256SUMS
+              echo
+            elif [ -s zwrt/logs/package/error.txt ]; then
+              cat zwrt/logs/package/error.txt
+            fi
+            echo "ccache: ${CCACHE_KEY:-none}"
+            CCACHE_DIR=$FW_SRC/.ccache zwrt/staging_dir/host/bin/ccache -s
+            df -h /
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.config_only && 'config' || 'firmware' }}-${{ matrix.id }}
+          path: out/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Upload the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.id }}-${{ github.run_attempt }}
+          path: |
+            zwrt/.config
+            zwrt/logs/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  summary:
+    name: Summary
+    needs: [plan, prepare, build]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    steps:
+      - name: List the result of every package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          # The latest attempt of every job, so a re-run of the failed ones completes the table
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | {name, url: .html_url, result: (.conclusion // .status),
+              minutes: (if .completed_at and .started_at then ((.completed_at | fromdate) - (.started_at | fromdate)) / 60 | round else null end)}' > jobs.json
+          jq -rn --argjson matrix "$MATRIX" --slurpfile jobs jobs.json '
+            def row($label; $name): ([$jobs[] | select(.name == $name)][0]) as $j
+              | "| \(if $j.result == "success" then "✅" elif $j == null or $j.result == "skipped" then "➖" else "❌" end) \($label) | \($j.result // "not started") | \($j.minutes // "-") | \(if $j then "[log](\($j.url))" else "" end) |";
+            row("Shared caches"; "Prepare the shared caches"),
+            ($matrix[] | row(.id; "Build \(.id)"))' > rows.txt
+          {
+            echo "### Packages from \`${COMMIT:0:10}\`, version \`$REVISION\`"
+            echo
+            echo "| Package | Result | Minutes | |"
+            echo "| :--- | :--- | ---: | :--- |"
+            cat rows.txt
+            echo
+            echo "Not tested on devices. Every package is an artifact of this run, with its manifest, .config and SHA256SUMS."
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - nnp-integration
     paths:
       - 'feeds.conf.default'
       - 'target/linux/zte/**'
@@ -24,6 +25,7 @@ on:
   pull_request:
     branches:
       - master
+      - nnp-integration
   workflow_dispatch:
 
 permissions:
