@@ -97,7 +97,7 @@ return view.extend({
 				E('div', { 'class': 'zfttr-form' }, [
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, [ String(onu.sn || '-') ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, [ (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')' ]) ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫光功率'), E('span', {}, [ '收光 (RX): ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 发光 (TX): ' + api.fmtDbm(onu.onu_tx_dbm), api.opticalFixMark(onu) ]) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫光功率'), E('span', {}, [ '收光 (RX): ' + api.fmtDbm(onu.onu_rx_dbm, onu.online, onu.onu_rx_no_light) + ' / 发光 (TX): ' + api.fmtDbm(onu.onu_tx_dbm, onu.online), api.opticalFixMark(onu) ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '在线时长'), E('span', {}, onu.online ? api.fmtUptime(onu.uptime_s) : api.offlineText(onu.offline_reason)) ]),
 					(onu.online && webUrl) ? E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '管理页面'),
 						E('a', { 'href': webUrl, 'target': '_blank', 'rel': 'noopener noreferrer', 'style': 'font-family:var(--zfttr-mono);' }, [ webUrl ]) ]) : '',
@@ -190,7 +190,7 @@ return view.extend({
 
 		var rows = onus.map(function(o) {
 			var stInfo = api.fmtOnuState(o.state, o.blocked, o.offline_reason);
-			var rxSt = o.online ? api.rxPowerStatus(o.onu_rx_dbm) : null;
+			var rxSt = o.online ? api.rxPowerStatus(o.onu_rx_dbm, o.onu_rx_no_light) : null;
 			var webUrl = api.onuWebUrl(o);
 			return E('tr', {}, [
 				E('td', {}, o.onu_id >= 0 ? ('#' + o.onu_id) : '-'),
@@ -200,11 +200,11 @@ return view.extend({
 				E('td', {}, api.pill(stInfo.tone, stInfo.text)),
 				E('td', {}, o.online ? (Number(o.distance_m || 0).toFixed(1) + ' m') : '-'),
 				E('td', {}, [
-					E('span', {}, api.fmtDbm(o.onu_rx_dbm)),
+					E('span', {}, api.fmtDbm(o.onu_rx_dbm, o.online, o.onu_rx_no_light)),
 					(rxSt && rxSt.tone !== 'ok' && rxSt.tone !== 'muted') ? E('span', { 'style': 'margin-left:5px;' }, api.pill(rxSt.tone, rxSt.text)) : '',
 					api.opticalFixMark(o)
 				]),
-				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_tx_dbm)), api.opticalFixMark(o) ]),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_tx_dbm, o.online)), api.opticalFixMark(o) ]),
 				E('td', {}, o.online ? api.fmtUptime(o.uptime_s) : '-'),
 				E('td', {}, [
 					E('button', {

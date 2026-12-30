@@ -112,13 +112,18 @@ function valid_sn(sn) {
 	return match(sn || '', /^[A-Z]{4}[0-9A-Fa-f]{8}$|^[0-9A-Fa-f]{16}$/) != null;
 }
 
+/* Keep numeric replies from older daemons, including 0. Neither an
+ * absent key nor an empty string is a reading.
+ */
+function dbm_number(v) {
+	if (type(v) == 'string' && length(trim(v)))
+		v = +v;
+	return (type(v) in [ 'int', 'double' ] && v == v) ? v : null;
+}
+
 function valid_dbm(v) {
-	if (v == null)
-		return null;
-	const n = +v;
-	if (n <= -39.5)
-		return null;
-	return n;
+	const n = dbm_number(v);
+	return (n != null && n > -39.5) ? n : null;
 }
 
 /* LOID / password: printable ASCII only, at most max_len bytes */
@@ -726,6 +731,7 @@ const methods = {
 					const sn = uc(clean_ascii(o.sn || '', 24));
 					seen[sn] = true;
 					const sv = saved_onus[sn];
+					const rx = dbm_number(o.onu_rx_dbm);
 					push(onus, {
 						onu_id: o.onu_id,
 						sn: sn,
@@ -739,7 +745,8 @@ const methods = {
 						us_rate: (o.us_rate == '2.488G') ? '2.488G' : '1.244G',
 						offline_reason: (o.offline_reason in [ 'no_signal', 'power_off' ]) ? o.offline_reason : '',
 						olt_rx_dbm: valid_dbm(o.olt_rx_dbm),
-						onu_rx_dbm: valid_dbm(o.onu_rx_dbm),
+						onu_rx_dbm: valid_dbm(rx),
+						onu_rx_no_light: rx != null && rx <= -39.5,
 						onu_tx_dbm: valid_dbm(o.onu_tx_dbm),
 						onu_optical_fixed: !!o.onu_optical_fixed,
 						onu_rx_raw_dbm: o.onu_optical_fixed ? valid_dbm(o.onu_rx_raw_dbm) : null,

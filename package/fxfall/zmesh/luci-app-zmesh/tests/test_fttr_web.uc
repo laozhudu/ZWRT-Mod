@@ -82,11 +82,28 @@ check('non-object', t.fttr_onu_web(null, maps, mg).ip, '');
 /* Whole topology, zmeshd down: OMCI rows carry the address */
 uci.load('zmesh');
 const g = uci.get_all('zmesh', 'global') || {};
+by_sn.TSTA00000001.onu_tx_dbm = 2;
+by_sn.TSTA00000002.onu_rx_dbm = 0;
+by_sn.TSTA00000003.onu_rx_dbm = -29;
+by_sn.TSTB00000004.onu_rx_dbm = ' ';
+by_sn.TSTA00000005.onu_rx_dbm = false;
+by_sn.TSTA00000006.onu_rx_dbm = -40;
 let topo = t.build_topology_nodes(uci, g, {}, [], 'disabled', []);
 const rows = {};
 for (let n in topo.nodes)
 	if (n.fttr_sn)
 		rows[n.fttr_sn] = n;
+check('missing RX', rows.TSTA00000001.onu_rx_dbm === null, true);
+check('TX only', rows.TSTA00000001.onu_tx_dbm, 2);
+check('missing RX health', rows.TSTA00000001.optical_health, 'unknown');
+check('real RX zero', rows.TSTA00000002.onu_rx_dbm === 0, true);
+check('overload RX', rows.TSTA00000002.optical_health, 'overload');
+check('no light', rows.TSTA00000006.optical_health, 'no_light');
+check('weak count including no light', topo.fttr.weak_count, 2);
+check('missing TX', rows.TSTA00000002.onu_tx_dbm === null, true);
+check('weak RX', rows.TSTA00000003.optical_health, 'weak');
+check('empty RX', rows.TSTB00000004.onu_rx_dbm === null, true);
+check('boolean RX', rows.TSTA00000005.onu_rx_dbm === null, true);
 check('row arp-only ip', rows.TSTA00000001?.ip, '192.0.2.47');
 check('row arp-only proto', rows.TSTA00000001?.proto, 'fttr-omci');
 check('row arp-only zwrt', rows.TSTA00000001?.fttr_zwrt, true);
@@ -108,6 +125,8 @@ topo = t.build_topology_nodes(uci, g, {}, raw, 'disabled', []);
 const nodes = {};
 for (let n in topo.nodes)
 	nodes[n.node_id] = n;
+check('merged overload RX', nodes['02:00:5e:00:53:28']?.optical_health, 'overload');
+check('merged missing RX', nodes['02:00:5e:00:53:18']?.optical_health, 'unknown');
 check('merged by br mac', nodes['02:00:5e:00:53:18']?.fttr_sn, 'TSTA00000001');
 check('merged ip', nodes['02:00:5e:00:53:18']?.ip, '192.0.2.47');
 check('merged zwrt', nodes['02:00:5e:00:53:18']?.fttr_zwrt, true);
