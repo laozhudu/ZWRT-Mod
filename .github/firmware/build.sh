@@ -123,12 +123,23 @@ configure() { # [command to run on .config first]
 	)
 }
 
+expected_packages() {
+	echo kmod-nnp nnp-firmware zte-pon-tools fwupdate luci-app-fwupdate
+	case "$FW_ID" in
+		g7615av5-*) echo kmod-mt7915e kmod-mt7916-firmware ;;
+		g100p-*) echo kmod-mt7996e kmod-mt7990-firmware uboot-envtools ;;
+		f7005mv3-*) return 0 ;;
+		*) die "unknown package $FW_ID" ;;
+	esac
+	echo kmod-zte-nnp-wed zte-fttrd zmeshd zmesh-agent zmesh-ctl luci-app-zmesh
+}
+
 # defconfig silently replaces a device it does not know with another one
 check_device() {
 	grep -qx "CONFIG_TARGET_${target}_DEVICE_$FW_PROFILE=y" "$FW_SRC/.config" ||
 		die "$FW_PROFILE is not a device of this source"
 	local dep
-	for dep in kmod-nnp nnp-firmware fwupdate luci-app-fwupdate; do
+	for dep in $(expected_packages); do
 		grep -Fxq "CONFIG_PACKAGE_$dep=y" "$FW_SRC/.config" || die "$FW_ID needs $dep"
 	done
 	if grep -Eq '^CONFIG_PACKAGE_kmod-zte-(npu|npu-pon|fnoffload|direct-ge)=[ym]$' "$FW_SRC/.config"; then
@@ -145,9 +156,6 @@ check_device() {
 		check_lite_packages "$(sed -n 's/^CONFIG_PACKAGE_\(.*\)=y$/\1/p' "$FW_SRC/.config")"
 	elif grep -Fxq CONFIG_ZTE_F7005MV3_LITE=y "$FW_SRC/.config"; then
 		die "F7005MV3 Lite option on a different profile"
-	fi
-	if [[ $FW_ID != f7005mv3-* ]]; then
-		grep -Fxq CONFIG_PACKAGE_kmod-zte-nnp-wed=y "$FW_SRC/.config" || die "$FW_ID needs WED"
 	fi
 }
 
@@ -235,25 +243,27 @@ build() {
 	root=$(echo build_dir/target-*/root-zte)
 	grep -qF "DISTRIB_REVISION='$FW_REVISION'" "$root/etc/openwrt_release" ||
 		die "$FW_ID: wrong version, $(grep REVISION "$root/etc/openwrt_release")"
+	local overlay="$FW_TOOLKIT/files-$edition/etc/uci-defaults" defaults="$root/etc/uci-defaults"
+	local role=master other=slave
 	case "$FW_ID" in
-		f7005mv3-lite)
-			grep -Fxq lite "$root/etc/zwrt-edition" || die "Lite marker missing" ;;
-		f7005mv3-full)
-			[[ ! -e $root/etc/zwrt-edition ]] || grep -Fxq full "$root/etc/zwrt-edition" ||
-				die "unexpected edition marker" ;;
+		f7005mv3-*)
+			if [[ $edition == lite || -e $root/etc/zwrt-edition ]]; then
+				cmp <(printf '%s\n' "$edition") "$root/etc/zwrt-edition"
+			fi ;;
 		*)
-			grep -Fxq "uci -q set zmesh.global.edition='$edition'" "$root/etc/uci-defaults/80-zwrt-zmesh-edition" ||
+			if [[ $edition == lite ]]; then role=slave; other=master; fi
+			cmp "$overlay/80-zwrt-zmesh-edition" "$defaults/80-zwrt-zmesh-edition"
+			cmp "$overlay/98-zwrt-fttr-$role" "$defaults/98-zwrt-fttr-$role"
+			[[ ! -e $defaults/98-zwrt-fttr-$other ]] || die "mixed FTTR roles"
+			grep -Fxq "uci -q set zmesh.global.edition='$edition'" "$defaults/80-zwrt-zmesh-edition" ||
 				die "wrong Mesh edition for $FW_ID" ;;
 	esac
 	cmp package/utils/fwupdate/files/fwupdate.uc "$root/usr/sbin/fwupdate"
 	grep -Fq -- '-squashfs-sysupgrade-nnp.bin' "$root/usr/sbin/fwupdate" || die "NNP updater missing"
 	local fw=package/firmware/zte runtime="$root/lib/firmware/nnp" item
-	for item in kmod-nnp nnp-firmware fwupdate luci-app-fwupdate; do
+	for item in $(expected_packages); do
 		grep -q "^$item - " "$FW_OUT/$FW_ID.manifest" || die "$item missing in the final image"
 	done
-	if [[ $FW_ID != f7005mv3-* ]]; then
-		grep -q '^kmod-zte-nnp-wed - ' "$FW_OUT/$FW_ID.manifest" || die "missing WED in $FW_ID"
-	fi
 	if grep -Eq '^kmod-zte-(npu|npu-pon|fnoffload|direct-ge) - ' "$FW_OUT/$FW_ID.manifest"; then
 		die "retired data path in $FW_ID"
 	fi
