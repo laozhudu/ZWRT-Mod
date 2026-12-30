@@ -122,6 +122,7 @@ static uint32_t cnt_tcont[0x120 * 2];		/* payload and idle by Alloc-ID */
 static uint32_t frames_us, sop, bip, rnd, laser_restarts;
 static struct zx201_omci_frame rxq[64];
 static unsigned int rxn;
+static uint16_t fail_send_me;
 
 /* What went down the fibre: every PLOAMd and OMCI message, as a running hash,
  * the PLOAMd messages and the OMCI of provisioning runs without transaction
@@ -600,6 +601,12 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags)
 	(void)flags;
 	assert(n == sizeof(f));
 	memcpy(&f, buf, n);
+	if (fail_send_me) {
+		assert(f.msg_type == OMCI_ACT_GET && ntohs(f.me_class_be) == fail_send_me);
+		fail_send_me = 0;
+		errno = ENOBUFS;
+		return -1;
+	}
 	trace_add(&trace, "O", 1);
 	trace_add(&trace, buf, n);
 	if (ntohs(f.gem_be) < FTTR_MAX_ONUS && ctx.onus[ntohs(f.gem_be)].prov_phase) {
@@ -2088,6 +2095,65 @@ static void test_poll_timing(void)
 	printf("OMCI poll timing: passed\n");
 }
 
+static void fail_poll(uint16_t me)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+	const uint8_t turn = o->telemetry_turn, unanswered = o->sync_unanswered;
+
+	fail_send_me = me;
+	assert(omci_olt_poll_onu_telemetry(&ctx, o) == -ENOBUFS);
+	assert(!fail_send_me && !rxn && !o->poll_ms && !o->poll_due);
+	assert(o->telemetry_turn == turn + 1U && o->sync_unanswered == unanswered);
+}
+
+static void test_poll_send_error(void)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+
+	model_up(false, FTTR_DBA_STATIC, false, true, true);
+	omci_olt_handle_rx(&ctx);
+	assert(o->omci_uni_cnt && !o->sync_unanswered && !o->omci_loss);
+	o->poll_due = true;
+	o->telemetry_turn = 0;
+	fail_poll(257);
+	fail_poll(2);
+	fail_poll(11);
+	fail_poll(2);
+	fail_poll(263);
+	sl[0].sync = 42U;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && o->sync_unanswered == 1U);
+	omci_olt_handle_rx(&ctx);
+	assert(o->sync_last == 42U && !o->sync_unanswered && !o->omci_loss);
+
+	/* Only the poll that reached the wire counts against the next answer. */
+	o->telemetry_turn = 1;
+	sl[0].mute_me = 2;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && o->sync_unanswered == 1U);
+	sim_usleep(OMCI_TIMEOUT_MS * 1000U);
+	fail_poll(11);
+	fail_poll(2);
+	fail_poll(263);
+	sl[0].mute_me = 0;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && o->sync_unanswered == 2U);
+	omci_olt_handle_rx(&ctx);
+	assert(!o->sync_unanswered && o->omci_loss == 1U);
+
+	/* Saturate on successful sends only. Never wrap to zero. */
+	o->telemetry_turn = 1;
+	o->sync_unanswered = 254U;
+	fail_poll(2);
+	o->telemetry_turn = 1;
+	sl[0].mute_me = 2;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && o->sync_unanswered == 255U);
+	sim_usleep(OMCI_TIMEOUT_MS * 1000U);
+	o->telemetry_turn = 1;
+	sl[0].mute_me = 0;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && o->sync_unanswered == 255U);
+	omci_olt_handle_rx(&ctx);
+	assert(!o->sync_unanswered && o->omci_loss == FTTR_REREG_LOSS_CAP);
+	printf("OMCI poll send error: passed\n");
+}
+
 /* MIB data sync 0 in service, with either model and a slave that counts */
 static void test_audit(void)
 {
@@ -2848,6 +2914,7 @@ int main(void)
 	test_mib_replies();
 	test_audit_timeout();
 	test_poll_timing();
+	test_poll_send_error();
 	test_audit();
 	test_omci_get();
 	test_omci_pm();

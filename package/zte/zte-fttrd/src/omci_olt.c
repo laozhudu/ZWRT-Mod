@@ -1680,12 +1680,24 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 static int omci_poll_send(struct fttr_ctx *ctx, struct fttr_onu *onu, uint16_t me,
 			  uint16_t inst, const uint8_t c[32])
 {
-	onu->poll_tid = omci_next_tid(ctx);
+	const uint16_t tid = omci_next_tid(ctx);
+	const int rc = omci_send_tid(ctx, onu->omci_gem, tid, OMCI_ACT_GET, me, inst, c);
+
+	/* Consume the turn even on a local error. Only a sent Get can be
+	 * pending or count as a missed MIB data sync reply.
+	 */
+	onu->poll_due = false;
+	if (rc) {
+		onu->poll_ms = 0;
+		return rc;
+	}
+	onu->poll_tid = tid;
 	onu->poll_me = me;
 	onu->poll_inst = inst;
 	onu->poll_ms = fttr_mono_ms();
-	onu->poll_due = false;
-	return omci_send_tid(ctx, onu->omci_gem, onu->poll_tid, OMCI_ACT_GET, me, inst, c);
+	if (me == 2U && onu->sync_unanswered < 255U)
+		onu->sync_unanswered++;
+	return 0;
 }
 
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
@@ -1706,8 +1718,6 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	/* One request at a time. ONU data (ME 2) reports the MIB data sync */
 	turn = onu->telemetry_turn++;
 	if (turn & 1U) {
-		if (onu->sync_unanswered < 255U)
-			onu->sync_unanswered++;
 		put16(&c[0], OMCI_SYNC_MASK);
 		return omci_poll_send(ctx, onu, 2U, 0U, c);
 	}
@@ -1731,10 +1741,7 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	 */
 	c[0] = 0x00U;
 	c[1] = 0x44U;
-	int rc = omci_poll_send(ctx, onu, 263U, 0x8001U, c);
-	if (rc)
-		onu->poll_ms = 0;
-	return rc;
+	return omci_poll_send(ctx, onu, 263U, 0x8001U, c);
 }
 
 /* One line when the MIB data sync of a slave in service changes, for example
