@@ -176,6 +176,8 @@ const ZMESH_UNSET = '__unset__';
 /* What the Mesh profile and a user AP share */
 const WIFI_OPTS = [ 'ssid', 'encryption', 'key', 'hidden' ];
 const WDS_OPTS = { wds: '1', multi_ap: '3', wps_pushbutton: '1' };
+const FT_SAE_OPTS = [ 'beacon_prot', 'nasid' ];
+const CTRL_AP_OPTS = [ ...keys(WDS_OPTS), ...FT_SAE_OPTS ];
 const confdir = getenv('ZMESH_UCI_CONFDIR');
 const dry_run = (getenv('ZMESH_DRY_RUN') == '1');
 const uci = confdir ? cursor(confdir) : cursor();
@@ -549,10 +551,10 @@ function restore_saved(s, opt) {
 	return true;
 }
 
-/* A former primary must not keep advertising the controller's WDS role. */
-function release_wds(s) {
+/* Release controller overrides on a former primary or role handoff. */
+function release_options(s, opts) {
 	let dirty = false;
-	for (let opt, val in WDS_OPTS) {
+	for (let opt in opts) {
 		if (restore_saved(s, opt))
 			dirty = true;
 		if (s[`zmesh_set_${opt}`] != null) {
@@ -592,7 +594,7 @@ function restore_wireless(with_markers) {
 			dirty = true;
 		}
 		if (!with_markers) {
-			if (agent_owned && s['.type'] == 'wifi-iface' && release_wds(s))
+			if (agent_owned && s['.type'] == 'wifi-iface' && release_options(s, CTRL_AP_OPTS))
 				dirty = true;
 			continue;
 		}
@@ -713,7 +715,7 @@ if (agent_owned) {
 		const sn = s['.name'] || '';
 		if (extra_section(sn) || (ac_section(sn) && s.zmesh_managed != '1'))
 			push(left, s['.name']);
-		else if (release_wds(s))
+		else if (release_options(s, own_section(s) ? keys(WDS_OPTS) : CTRL_AP_OPTS))
 			undone = true;
 	});
 	for (let sn in left)
@@ -751,7 +753,11 @@ if (g.enabled != '1' || g.role == 'master') {
  * radio settings, the schedule and the guest network are still done here.
  */
 let ac_profiles = false;
-uci.foreach('zmesh', 'wlan_profile', () => { ac_profiles = true; });
+uci.foreach('zmesh', 'wlan_profile', (s) => {
+	/* Match zmesh-compile-cfg: ignore drafts without an SSID. */
+	if (length(trim('' + (s.ssid || ''))))
+		ac_profiles = true;
+});
 
 function rand_hex(n) {
 	const fp = open('/dev/urandom', 'r');
@@ -984,7 +990,7 @@ for (let r in radios)
 function no_profile() {
 	let dirty = sched_undo();
 	uci.foreach('wireless', 'wifi-iface', (s) => {
-		if (release_wds(s))
+		if (release_options(s, ac_profiles || own_section(s) ? keys(WDS_OPTS) : CTRL_AP_OPTS))
 			dirty = true;
 	});
 	if (dirty) {
@@ -1705,8 +1711,10 @@ function adopt_local_wifi() {
 		else if (synced)
 			mine = !ours && wifi_same(target, ap_wifi(s, 'zmesh_set_'));
 		else
+			/* AC-only FT overrides are not evidence of an old SSID sync. */
 			mine = (state == null && !force &&
-				length(filter(keys(s), (k) => index(k, 'zmesh_orig_') == 0)) > 0);
+				length(filter(keys(s), (k) => index(k, 'zmesh_orig_') == 0 &&
+					!(substr(k, 11) in FT_SAE_OPTS))) > 0);
 
 		if (mine) {
 			const sec = normalize_sec(have.enc, have.key, r.band);
@@ -1797,7 +1805,7 @@ function adopt_local_wifi() {
 if (!ac_profiles)
 	adopt_local_wifi();
 
-const wds_aps = {};
+const wds_aps = {}, ft_sae_aps = {};
 
 function normalize_mac_hex(val) {
 	const hex = replace(lc(trim('' + (val || ''))), /[^0-9a-f]/g, '');
@@ -1852,24 +1860,21 @@ function take_over(psec, want, dev_sec) {
 		if (is_sae) {
 			const kh_key = derive_ft_kh_key(sec_cfg.key, mdom, t_ssid);
 			set_if_diff(psec, 'ft_psk_generate_local', '0');
-			set_if_diff(psec, 'beacon_prot', '0');
-			set_if_diff(psec, 'nasid', derive_ft_nasid(psec, dev_sec, local_mac));
+			ft_sae_aps[psec] = true;
+			set_dev(psec, 'beacon_prot', '0');
+			set_dev(psec, 'nasid', derive_ft_nasid(psec, dev_sec, local_mac));
 			set_list_if_diff(psec, 'r0kh', [ `ff:ff:ff:ff:ff:ff,*,${kh_key}` ]);
 			set_list_if_diff(psec, 'r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${kh_key}` ]);
 		} else {
 			set_if_diff(psec, 'ft_psk_generate_local', '1');
 			del_if_set(psec, 'r0kh');
 			del_if_set(psec, 'r1kh');
-			restore_opt(psec, 'beacon_prot');
-			restore_opt(psec, 'nasid');
 		}
 	} else {
 		set_if_diff(psec, 'ieee80211r', '0');
 		del_if_set(psec, 'ft_psk_generate_local');
 		del_if_set(psec, 'r0kh');
 		del_if_set(psec, 'r1kh');
-		restore_opt(psec, 'beacon_prot');
-		restore_opt(psec, 'nasid');
 	}
 
 	if (acl_on) {
@@ -1957,9 +1962,13 @@ for (let s in all_ifaces) {
 	if (extra_section(sn) && !keep_extra[sn]) {
 		uci.delete('wireless', sn);
 		changed = true;
-	} else if (!wds_aps[sn] && release_wds(s)) {
-		changed = true;
+		continue;
 	}
+	if (!wds_aps[sn] && release_options(s, keys(WDS_OPTS)))
+		changed = true;
+	/* AC, including its automatic FT transitions, owns the primary with profiles. */
+	if (!ac_profiles && !ft_sae_aps[sn] && !own_section(s) && release_options(s, FT_SAE_OPTS))
+		changed = true;
 }
 
 if (changed || marked)
