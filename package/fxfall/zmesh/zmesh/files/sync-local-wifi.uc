@@ -752,11 +752,20 @@ if (g.enabled != '1' || g.role == 'master') {
  * Networks set up in the AC page: apply-local-ac puts them on the radios. The
  * radio settings, the schedule and the guest network are still done here.
  */
-let ac_profiles = false;
+/* Match zmesh-compile-cfg. Even a disabled profile owns its SSID. */
+let ac_profiles = false, ac_guest = false, ac_guest_net = false;
 uci.foreach('zmesh', 'wlan_profile', (s) => {
-	/* Match zmesh-compile-cfg: ignore drafts without an SSID. */
-	if (length(trim('' + (s.ssid || ''))))
-		ac_profiles = true;
+	const name = trim('' + (s.ssid || ''));
+	if (!length(name))
+		return;
+	ac_profiles = true;
+	if (lc(trim('' + (s.kind || ''))) != 'guest')
+		return;
+	if (s['.name'] == 'guest_net' || name == trim('' + (g.guest_ssid || '')))
+		ac_guest = true;
+	if (!(lc(trim('' + (s.enabled ?? '1'))) in [ '0', 'false', 'off', 'no', 'disabled' ]) &&
+	    int(s.vlan_id || 0) == 0)
+		ac_guest_net = true;
 });
 
 function rand_hex(n) {
@@ -1509,7 +1518,7 @@ const raw_acl = g.acl_mac;
 const acl_list = (type(raw_acl) == 'array') ? raw_acl : (raw_acl ? [ raw_acl ] : []);
 const acl_on = (acl_mode == 'allow' || acl_mode == 'deny') && length(acl_list) > 0;
 
-let guest_en = (g.guest_enabled == '1' && length(trim('' + (g.guest_ssid || ''))) > 0);
+let guest_en = (!ac_guest && g.guest_enabled == '1' && length(trim('' + (g.guest_ssid || ''))) > 0);
 const guest_ssid = trim('' + (g.guest_ssid || 'ZMesh-Guest'));
 const guest_key = trim('' + (g.guest_key || g.guest_passphrase || ''));
 const iot_en = (!ac_profiles && g.iot_enabled == '1' && length(trim('' + (g.iot_ssid || ''))) > 0);
@@ -1517,17 +1526,17 @@ const iot_ssid = trim('' + (g.iot_ssid || 'ZMesh-IoT'));
 const iot_key = trim('' + (g.iot_key || g.iot_passphrase || ''));
 
 /* No router, no guest network: in the home LAN a guest would reach everything */
-const guest_wan = guest_en ? guest_wan_zone() : null;
-if (guest_en && !guest_wan) {
-	warn('sync-local-wifi: this unit does not route to a WAN, guest Wi-Fi not started\n');
-	guest_en = false;
-}
-/* A key hostapd would refuse: no AP, no network either */
 if (guest_en && !key_sec(guest_key))
 	guest_en = false;
-if (guest_en && !guest_net_up(guest_wan)) {
-	warn('sync-local-wifi: no free address range, guest Wi-Fi not started\n');
-	guest_en = false;
+let guest_net = guest_en || ac_guest_net;
+if (guest_net) {
+	const wan = guest_wan_zone();
+	if (!wan || !guest_net_up(wan)) {
+		warn(wan ? 'sync-local-wifi: no free address range, guest Wi-Fi not started\n' :
+			'sync-local-wifi: this unit does not route to a WAN, guest Wi-Fi not started\n');
+		guest_net = false;
+		guest_en = false;
+	}
 }
 
 /* Cut s to at most max bytes, not inside a UTF-8 sequence */
@@ -1572,6 +1581,9 @@ const band_slot = (b) => (b in [ '2g', '5g' ]) ? b : 'hi';
 /* Additional networks of the Quick Setup page */
 const extra_bss = [];
 uci.foreach('zmesh', 'bss', (s) => {
+	/* Tagged additional networks are bound to their VLAN by apply-local-ac. */
+	if (int(s.vlan_id || 0) != 0)
+		return;
 	const name = trim('' + (s.ssid ?? ''));
 	if (!ac_profiles && s.enabled != '0' && length(name) && length(extra_bss) < 4)
 		push(extra_bss, {
@@ -1703,18 +1715,19 @@ function adopt_local_wifi() {
 			have.ssid = want.ssid;
 
 		let mine = false;
-		if (wifi_same(have, target)) {
-			/* nothing to decide */
-		} else if (local)
+		if (wifi_same(have, target) || (s.zmesh_set_ac_ap && ours)) {
+			/* The previous AC network was not a manual edit. */
+		} else if (s.zmesh_set_ac_ap)
+			mine = !ours;
+		else if (local)
 			/* Switched on again after a key was set: its old open state does not open the mesh */
 			mine = (synced && !ours) || have.enc != 'none' || target.enc == 'none';
 		else if (synced)
 			mine = !ours && wifi_same(target, ap_wifi(s, 'zmesh_set_'));
 		else
-			/* AC-only FT overrides are not evidence of an old SSID sync. */
+			/* AC-only FT and WDS overrides are not evidence of an old SSID sync. */
 			mine = (state == null && !force &&
-				length(filter(keys(s), (k) => index(k, 'zmesh_orig_') == 0 &&
-					!(substr(k, 11) in FT_SAE_OPTS))) > 0);
+				length(filter(WIFI_OPTS, (opt) => s[`zmesh_orig_${opt}`] != null)) > 0);
 
 		if (mine) {
 			const sec = normalize_sec(have.enc, have.key, r.band);
@@ -1959,12 +1972,26 @@ for (let r in radios) {
 
 for (let s in all_ifaces) {
 	const sn = s['.name'] || '';
+	if (index(sn, 'zmesh_ac_') == 0 && s.zmesh_ac_guest == '1') {
+		if (s.network == GUEST_NET && !guest_net) {
+			uci.delete('wireless', sn);
+			changed = true;
+			continue;
+		}
+		set_if_diff(sn, 'disabled', quiet.guest ? '1' : '0');
+	}
 	if (extra_section(sn) && !keep_extra[sn]) {
 		uci.delete('wireless', sn);
 		changed = true;
 		continue;
 	}
-	if (!wds_aps[sn] && release_options(s, keys(WDS_OPTS)))
+	/* An AC plan may already have taken over the primary AP. */
+	const ac_ap = ac_profiles && s.zmesh_set_ac_ap != null;
+	if (!ac_profiles && s.zmesh_set_ac_ap != null) {
+		uci.delete('wireless', sn, 'zmesh_set_ac_ap');
+		marked = true;
+	}
+	if (!wds_aps[sn] && release_options(s, ac_ap ? [ 'multi_ap', 'wps_pushbutton' ] : keys(WDS_OPTS)))
 		changed = true;
 	/* AC, including its automatic FT transitions, owns the primary with profiles. */
 	if (!ac_profiles && !ft_sae_aps[sn] && !own_section(s) && release_options(s, FT_SAE_OPTS))
@@ -1982,6 +2009,6 @@ if (waiting) {
 }
 if (changed)
 	reload_wifi();
-if (!guest_en)
+if (!guest_net)
 	guest_net_down();
 exit(0);
