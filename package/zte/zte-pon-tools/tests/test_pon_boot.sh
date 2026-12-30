@@ -44,13 +44,15 @@ chmod +x "$r/uci"
 export master=OFF legacy_master= split_master=
 
 fixture() {
-	sed -e 's|/lib/functions/zte-pon-module.sh|"$r/module.sh"|g' \
+	sed -e 's|/lib/functions/zte-pon-mac.sh|"$r/mac.sh"|g' \
+	    -e 's|/lib/functions/zte-pon-module.sh|"$r/module.sh"|g' \
 	    -e 's|/etc/|$r/etc/|g;s|/sys/|$r/sys/|g;s|/proc/|$r/proc/|g' \
 	    -e 's|-c /dev/zte-pon|-f "$r/dev/zte-pon"|g;s|/dev/kmsg|$r/kmsg|g' \
 	    -e 's|/sbin/kmodloader|fake_loader|g;s|/usr/sbin/zte-ponctl|fake_ctl|g' \
 	    -e 's|/sbin/uci|$r/uci|g;s|/tmp/zte-pon|$r/tmp/zte-pon|g' "$@"
 }
 fixture "$pon/zte-pon-module.sh" > "$r/module.sh"
+fixture "$pon/zte-pon-mac.sh" > "$r/mac.sh"
 fixture "$nnp/files/09_nnp_network" "$pon/85_zte_pon_optical_gate" > "$r/boot.sh"
 sed -n '/^pon_prepare_config() {/,/^}/p; /^pon_require_driver() {/,/^}/p; /^start_service() {/,/^}/p; /^reload_service() {/,/^}/p' \
 	"$pon/zte-pond.init" | fixture > "$r/init.sh"

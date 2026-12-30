@@ -163,54 +163,12 @@ pon_optical_quiesce() {
 	fi
 }
 
-migrate_pon_mac_to_network() {
-	local pon_dev="$1" raw_mac="$2" hex="" norm_mac="" sec pon_sec="" pon_cur="" new_sec
-
-	[ -f /etc/config/network ] || return 1
-	raw_mac="$(printf '%s' "$raw_mac" | tr -d ' \t\r\n')"
-	case "$raw_mac" in
-		??:??:??:??:??:??) norm_mac="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')" ;;
-		??-??-??-??-??-??) norm_mac="$(printf '%s' "$raw_mac" | tr '-' ':' | tr 'a-f' 'A-F')" ;;
-		????????????)
-			case "$raw_mac" in *[!0-9a-fA-F]*) return 1 ;; esac
-			hex="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')"
-			norm_mac="${hex%??????????}:$(printf '%s' "$hex" | cut -c3-4):$(printf '%s' "$hex" | cut -c5-6):$(printf '%s' "$hex" | cut -c7-8):$(printf '%s' "$hex" | cut -c9-10):${hex#??????????}"
-			;;
-		*) return 1 ;;
-	esac
-	case "$norm_mac" in
-		00:00:00:00:00:00) return 1 ;;
-		?[02468ACE]:??:??:??:??:??) ;;
-		*) return 1 ;;
-	esac
-
-	for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
-		if [ "$(uci -q get "$sec.name")" = "$pon_dev" ]; then
-			pon_sec="$sec"
-			pon_cur="$(uci -q get "$sec.macaddr" || true)"
-		fi
-	done
-	if [ -z "$pon_sec" ]; then
-		new_sec="$(uci -q add network device)"
-		[ -n "$new_sec" ] || return 1
-		uci -q set "network.$new_sec.name=$pon_dev" || return 1
-		uci -q set "network.$new_sec.macaddr=$norm_mac" || return 1
-		uci -q commit network || return 1
-	elif [ -z "$pon_cur" ]; then
-		uci -q set "$pon_sec.macaddr=$norm_mac" || return 1
-		uci -q commit network || return 1
-	fi
-	return 0
-}
-
 migrate_legacy_pon_uci() (
 	local changed=0 legacy=0 stage v src_key dst_key old_sec legacy_mac=""
 
-	# A failed commit must not leave a staged value that looks migrated
-	# on the next attempt. Keep our writes private until each commit.
-	stage="$(mktemp -d /tmp/zte-pon-uci.XXXXXX)" || return 1
-	trap 'rm -f "$stage/pon" "$stage/network"; rmdir "$stage"' EXIT
-	uci() { command uci -t "$stage" "$@"; }
+	. /lib/functions/zte-pon-mac.sh
+	zte_pon_uci_stage pon zte-pon || return 1
+	legacy_mac="$(zte_pon_legacy_mac)" || return 1
 
 	[ -f /etc/config/pon ] || touch /etc/config/pon || return 1
 	uci -q get pon.main >/dev/null 2>&1 || { uci -q set pon.main=pon || return 1; changed=1; }
@@ -218,7 +176,6 @@ migrate_legacy_pon_uci() (
 	# One-time migration from retired /etc/config/zte-pon into /etc/config/pon (pon.main)
 	if [ -f /etc/config/zte-pon ] && uci -q get zte-pon.pon >/dev/null 2>&1; then
 		legacy=1
-		legacy_mac="$(uci -q get zte-pon.pon.macaddr 2>/dev/null || uci -q get zte-pon.pon.pon_mac 2>/dev/null || true)"
 		for pair in \
 			enabled:enabled mode:mode gemport:gemport auto_calibrate:auto_calibrate \
 			i2c_bus:i2c_bus sn:serial_number regid:registration_id \
@@ -242,7 +199,6 @@ migrate_legacy_pon_uci() (
 	# Consolidate legacy split sections (pon.omci / pon.oam / pon.line0*) into pon.main
 	for old_sec in omci oam line0 line0_omci line0_oam; do
 		uci -q get "pon.$old_sec" >/dev/null 2>&1 || continue
-		[ -n "$legacy_mac" ] || legacy_mac="$(uci -q get "pon.$old_sec.macaddr" 2>/dev/null || uci -q get "pon.$old_sec.pon_mac" 2>/dev/null || true)"
 		for k in enabled mode serial_number sn registration_id regid omci_tx_mode omci_ik_mode \
 			 omcc_version vendor_id equipment_id hardware_version software_version \
 			 operator_id loid loid_password disable_enhanced_security enh_sec_mode \
@@ -264,7 +220,7 @@ migrate_legacy_pon_uci() (
 		changed=1
 	done
 
-	local cur_dev pon_dev main_mac
+	local cur_dev pon_dev
 	cur_dev="$(uci -q get pon.main.device || true)"
 	pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
 	if [ -z "$cur_dev" ] || [ "$cur_dev" = "line0" ] || [ "$cur_dev" = "omci0" ] || \
@@ -275,27 +231,23 @@ migrate_legacy_pon_uci() (
 		pon_dev="$cur_dev"
 	fi
 
-	main_mac="$(uci -q get pon.main.macaddr 2>/dev/null || uci -q get pon.main.pon_mac 2>/dev/null || true)"
-	[ -n "$main_mac" ] && legacy_mac="$main_mac"
 	if [ -n "$legacy_mac" ]; then
-		if migrate_pon_mac_to_network "$pon_dev" "$legacy_mac"; then
-			if [ -n "$(uci -q get pon.main.macaddr 2>/dev/null || true)" ]; then
-				uci -q delete pon.main.macaddr || return 1
-				changed=1
-			fi
-			if [ -n "$(uci -q get pon.main.pon_mac 2>/dev/null || true)" ]; then
-				uci -q delete pon.main.pon_mac || return 1
+		zte_pon_store_mac "$pon_dev" "$legacy_mac" || return 1
+		if [ "$zte_pon_mac_result" = deferred ]; then
+			# Preserve a split-section fallback when the network entry is invalid.
+			if [ -z "$(zte_pon_legacy_mac pon.main)" ]; then
+				uci -q set "pon.main.macaddr=$legacy_mac" || return 1
 				changed=1
 			fi
 		else
-			# Keep the source (including split sections) for the next boot.
-			return 1
+			zte_pon_remove_mac || return 1
+			changed=1
 		fi
 	fi
 
 	# Remove the retired file only once all changes are durable.
 	if [ "$changed" = 1 ] || [ "$legacy" = 1 ]; then
-		uci -q commit pon || return 1
+		zte_pon_uci_commit pon || return 1
 	fi
 	if [ "$legacy" = 1 ]; then
 		rm -f /etc/config/zte-pon || return 1

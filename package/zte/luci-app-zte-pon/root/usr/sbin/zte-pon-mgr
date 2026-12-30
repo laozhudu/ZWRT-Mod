@@ -305,65 +305,22 @@ sync_factory_defaults() {
 	fi
 }
 
-migrate_legacy_pon_mac() {
-	local pon_dev="$1" raw_mac="" hex="" norm_mac="" sec pon_sec="" pon_cur="" new_sec changed=0 migrated=0
+# Exit 0 only for a new network address (the caller reloads netifd).
+# Distinguish a no-op from a failure to persist the selected address.
+migrate_legacy_pon_mac() (
+	local pon_dev="$1" stage legacy_mac
 
-	raw_mac="$(uci -q get pon.main.macaddr 2>/dev/null || uci -q get pon.main.pon_mac 2>/dev/null || true)"
-	[ -n "$raw_mac" ] || return 1
-
-	raw_mac="$(printf '%s' "$raw_mac" | tr -d ' \t\r\n')"
-	case "$raw_mac" in
-		??:??:??:??:??:??) norm_mac="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')" ;;
-		??-??-??-??-??-??) norm_mac="$(printf '%s' "$raw_mac" | tr '-' ':' | tr 'a-f' 'A-F')" ;;
-		????????????)
-			case "$raw_mac" in *[!0-9a-fA-F]*) norm_mac="" ;;
-			*)
-				hex="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')"
-				norm_mac="${hex%??????????}:$(printf '%s' "$hex" | cut -c3-4):$(printf '%s' "$hex" | cut -c5-6):$(printf '%s' "$hex" | cut -c7-8):$(printf '%s' "$hex" | cut -c9-10):${hex#??????????}"
-				;;
-			esac
-			;;
-	esac
-
-	if [ -f /etc/config/network ] && [ -n "$norm_mac" ]; then
-		case "$norm_mac" in
-			00:00:00:00:00:00) ;;
-			?[02468ACE]:??:??:??:??:??)
-				for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
-					if [ "$(uci -q get "$sec.name")" = "$pon_dev" ]; then
-						pon_sec="$sec"
-						pon_cur="$(uci -q get "$sec.macaddr" || true)"
-					fi
-				done
-				if [ -z "$pon_sec" ]; then
-					new_sec="$(uci -q add network device)"
-					if [ -n "$new_sec" ] &&
-					   uci -q set "network.$new_sec.name=$pon_dev" &&
-					   uci -q set "network.$new_sec.macaddr=$norm_mac" &&
-					   uci -q commit network; then
-						changed=1
-						migrated=1
-					fi
-				elif [ -z "$pon_cur" ]; then
-					if uci -q set "$pon_sec.macaddr=$norm_mac" &&
-					   uci -q commit network; then
-						changed=1
-						migrated=1
-					fi
-				else
-					migrated=1
-				fi
-				;;
-		esac
-	fi
-
-	if [ "$migrated" -eq 1 ]; then
-		uci -q delete pon.main.macaddr 2>/dev/null || true
-		uci -q delete pon.main.pon_mac 2>/dev/null || true
-		uci -q commit pon 2>/dev/null || true
-	fi
-	[ "$changed" -eq 1 ]
-}
+	[ -r /lib/functions/zte-pon-mac.sh ] || return 2
+	. /lib/functions/zte-pon-mac.sh
+	zte_pon_uci_stage pon || return 2
+	legacy_mac="$(zte_pon_legacy_mac pon.main)" || return 2
+	[ -n "$legacy_mac" ] || return 1
+	zte_pon_store_mac "$pon_dev" "$legacy_mac" || return 2
+	[ "$zte_pon_mac_result" != deferred ] || return 1
+	zte_pon_remove_mac || return 2
+	zte_pon_uci_commit pon || return 2
+	[ "$zte_pon_mac_result" = updated ]
+)
 
 parse_known_pon_mode() {
 	case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
@@ -806,6 +763,8 @@ apply_pon() {
 	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
 	if [ -n "$pon_dev" ] && migrate_legacy_pon_mac "$pon_dev"; then
 		net_migrated=1
+	elif [ "$?" = 2 ] && pon_master_enabled; then
+		fail "Could not persist migrated PON MAC"
 	fi
 
 	if ! pon_master_enabled; then
@@ -821,6 +780,8 @@ apply_pon() {
 	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
 	if [ -n "$pon_dev" ] && migrate_legacy_pon_mac "$pon_dev"; then
 		net_migrated=1
+	elif [ "$?" = 2 ] && pon_master_enabled; then
+		fail "Could not persist migrated PON MAC"
 	fi
 	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
 		old_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
