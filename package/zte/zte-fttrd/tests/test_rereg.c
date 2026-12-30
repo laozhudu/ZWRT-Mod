@@ -67,6 +67,7 @@ static struct slave {
 	uint16_t mute_me;	/* never answers requests for this ME */
 	bool mute_get;		/* only its Get requests */
 	uint8_t sync;		/* MIB data sync it reports */
+	bool no_sync_attr;	/* answers Get on ME 2 without the requested attribute */
 	const struct mib_row *mib;	/* its MIB upload, none without */
 	unsigned int mib_n;
 	bool zwrt;		/* answers the ZWRT marker probe; else ME 65450 is unknown */
@@ -484,6 +485,8 @@ static void sim_mib(struct slave *s, struct zx201_omci_frame *f, const uint8_t *
 	const uint8_t act = f->msg_type & 0x1fU;
 	unsigned int k;
 
+	if (act == 9U && me == 2U && !s->no_sync_attr)
+		memcpy(&f->content[1], req, 2);
 	if (!s->mib)
 		return;
 	f->content[3] = act == 9U && me == 2U ? s->sync : f->content[3];
@@ -1599,6 +1602,11 @@ static void do_poll_sync(void)
 	run(10, false);
 }
 
+static void do_wait(void)
+{
+	run(60, false);
+}
+
 /* Acknowledge of Assign_Alloc-ID, and changes of the MIB data sync */
 static void test_diag(void)
 {
@@ -1625,7 +1633,8 @@ static void test_diag(void)
 	assert(logged(do_poll_sync, sync) == 1U && ctx.onus[0].sync_last == 2U);
 	assert(!logged(do_run, sync));
 	assert(!logged(do_poll_sync, sync));	/* too soon after the last line */
-	run(60, false);
+	assert(ctx.onus[0].sync_last == 3U);	/* status is never rate limited */
+	assert(logged(do_wait, "MIB data sync changed from 2 to 3") == 1U);
 	assert(ctx.onus[0].sync_last == 3U && sl[0].resets == 1U);
 	printf("Acknowledge and MIB data sync log: passed\n");
 }
@@ -1839,16 +1848,20 @@ static void test_omci_stock(void)
 		}
 	}
 
-	/* A silent ME 2: not counted on */
-	hw_start(false, FTTR_URX_AUTO, FTTR_DBA_STATIC);
-	ctx.cfg.omci_stock = true;
-	set_mib(&sl[0], false);
-	sl[0].mute_me = 2;
-	sl[0].mute_get = true;
-	sl[0].here = true;
-	run(30, false);
-	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED && !ctx.onus[0].omci_second);
-	assert(ctx.onus[0].omci_accepted == 17U && ctx.onus[0].omci_sync_rd[0] == -1);
+	/* No ME 2 reply, or no attribute: no second pass and no sync reading */
+	for (int k = 0; k < 2; k++) {
+		hw_start(false, FTTR_URX_AUTO, FTTR_DBA_STATIC);
+		ctx.cfg.omci_stock = true;
+		set_mib(&sl[0], false);
+		sl[0].mute_me = k ? 0 : 2;
+		sl[0].mute_get = true;
+		sl[0].no_sync_attr = k;
+		sl[0].here = true;
+		run(30, false);
+		assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED && !ctx.onus[0].omci_second);
+		assert(ctx.onus[0].omci_accepted == 17U && ctx.onus[0].omci_sync_rd[0] == -1);
+		assert(!ctx.onus[0].sync_have && !ctx.onus[0].audit_logged);
+	}
 
 	/* Any other slave: the OMCI of the usual model */
 	for (int k = 0; k < 2; k++) {
@@ -1928,16 +1941,158 @@ static void test_omci_stock(void)
 	printf("omci_model 'stock': passed\n");
 }
 
-static void do_wait(void)
+static void test_mib_replies(void)
 {
-	run(60, false);
+	struct fttr_onu *o = &ctx.onus[0];
+	struct zx201_omci_frame good;
+
+	model_up(false, FTTR_DBA_STATIC, false, true, true);
+	omci_olt_handle_rx(&ctx);
+	assert(!rxn && o->sync_have && o->sync_last);
+	sl[0].sync = 0;
+	o->telemetry_turn = 1;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	good = rxq[0];
+	/* A stale transaction, another instance or another action cannot
+	 * consume this poll or cause a service audit.
+	 */
+	for (int k = 0; k < 3; k++) {
+		if (!k)
+			rxq[0].tc_id_be ^= htons(1U);
+		else if (k == 1)
+			rxq[0].me_inst_be ^= htons(1U);
+		else
+			rxq[0].msg_type ^= 1U;
+		omci_olt_handle_rx(&ctx);
+		assert(o->poll_ms && o->sync_unanswered == 1U && o->sync_last && !o->audit_logged);
+		rxq[rxn++] = good;
+	}
+	omci_olt_handle_rx(&ctx);
+	assert(!o->poll_ms && !o->sync_unanswered && !o->sync_last && o->audit_logged == OMCI_AUDIT_THERE);
+	/* A duplicate or a reply to another poll cannot change the reading */
+	good.content[3] = 42U;
+	rxq[rxn++] = good;
+	omci_olt_handle_rx(&ctx);
+	assert(!o->sync_last);
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	good.tc_id_be = rxq[0].tc_id_be;
+	rxq[rxn++] = rxq[0];
+	rxq[0] = good;
+	omci_olt_handle_rx(&ctx);
+	assert(!o->sync_last && !o->poll_ms);
+
+	/* A refusal or a different attribute answers the poll, but does not
+	 * replace the last valid reading.
+	 */
+	sl[0].sync = 42U;
+	for (int k = 0; k < 2; k++) {
+		o->telemetry_turn = 1;
+		assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+		if (k)
+			rxq[0].content[0] = 5U;
+		else
+			put16(&rxq[0].content[1], 0x4000U);
+		omci_olt_handle_rx(&ctx);
+		assert(!o->poll_ms && !o->sync_unanswered && !o->sync_last);
+	}
+
+	/* An unknown instance is only evidence for the instance asked about */
+	for (int k = 1; k <= 2; k++) {
+		omci_audit_send(&ctx, o, k);
+		assert(rxn == 1U);
+		good = rxq[0];
+		rxq[0].me_inst_be ^= htons(1U);
+		rxq[0].content[0] = 5U;
+		omci_olt_handle_rx(&ctx);
+		assert(o->audit_step == k && sl[0].resets == 1U);
+		rxq[rxn++] = good;
+		omci_olt_handle_rx(&ctx);
+		assert(!o->audit_step && sl[0].resets == 1U);
+	}
+	printf("MIB reply matching: passed\n");
+}
+
+static void test_audit_timeout(void)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+
+	for (uint8_t step = 1; step <= 2; step++) {
+		model_up(false, FTTR_DBA_STATIC, false, true, true);
+		omci_olt_handle_rx(&ctx);
+		omci_sync_note(o, 0);
+		omci_audit_send(&ctx, o, step);
+		assert(rxn == 1U);
+		struct zx201_omci_frame late = rxq[--rxn];
+
+		/* The audit timed out and the next poll reports a nonzero count. */
+		sim_usleep(OMCI_TIMEOUT_MS * 1000U);
+		o->telemetry_turn = 1;
+		assert(!omci_olt_poll_onu_telemetry(&ctx, o));
+		omci_olt_handle_rx(&ctx);
+		assert(o->sync_last && o->audit_step == step);
+		late.content[0] = step == 1U ? 4U : 5U;
+		rxq[rxn++] = late;
+		omci_olt_handle_rx(&ctx);
+		assert(sl[0].resets == 1U && o->audit_step == step && !o->audit_logged);
+
+		/* The next audit still counts the lost response. */
+		sl[0].mute_me = 268;
+		sl[0].sync = 0;
+		o->telemetry_turn = 1;
+		assert(!omci_olt_poll_onu_telemetry(&ctx, o));
+		omci_olt_handle_rx(&ctx);
+		assert(o->audit_lost == 1U && o->audit_step == 1U);
+	}
+	printf("MIB audit timeout: passed\n");
+}
+
+static void test_poll_timing(void)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+
+	model_up(false, FTTR_DBA_STATIC, false, true, true);
+	omci_olt_handle_rx(&ctx);
+	o->telemetry_turn = 1;
+	sl[0].sync = 42U;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	const uint16_t tid = o->poll_tid;
+	const int64_t sent = o->poll_ms;
+
+	/* Another slave in O4 brings the next tick forward to 150 ms.
+	 * A slow response must still reach status and unblock the ubus Get.
+	 */
+	assert(!omci_olt_diag_get(&ctx, 0, 0x49, 45, 1, 0x8000) && !ctx.diag.sent);
+	sim_usleep(150000);
+	assert(omci_olt_poll_onu_telemetry(&ctx, o) == -EAGAIN);
+	assert(o->poll_tid == tid && o->poll_ms == sent && o->telemetry_turn == 2U);
+	assert(!o->poll_due && o->sync_unanswered == 1U && rxn == 1U);
+	sim_usleep((OMCI_TIMEOUT_MS - 151U) * 1000U);
+	omci_olt_handle_rx(&ctx);
+	assert(!o->poll_ms && !o->sync_unanswered && o->sync_last == 42U);
+	assert(!ctx.diag.busy && !diag_rc && !rxn);
+
+	/* An expired poll cannot start an audit. The next answer accounts
+	 * for the loss, with no extra request for the 150 ms tick.
+	 */
+	o->telemetry_turn = 1;
+	sl[0].sync = 0;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	sim_usleep(OMCI_TIMEOUT_MS * 1000U);
+	omci_olt_handle_rx(&ctx);
+	assert(o->sync_unanswered == 1U && o->sync_last == 42U && !o->audit_logged);
+	o->telemetry_turn = 1;
+	sl[0].sync = 43U;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	omci_olt_handle_rx(&ctx);
+	assert(!o->sync_unanswered && o->omci_loss == 1U && o->sync_last == 43U);
+	printf("OMCI poll timing: passed\n");
 }
 
 /* MIB data sync 0 in service, with either model and a slave that counts */
 static void test_audit(void)
 {
-	static const char there[] = "is 0, service still there, left alone (ME 268 result 0 mask 0x8000 "
-				    "value 0x0100; ME 47 result 0 mask 0x1000 value 0x0100)";
+	static const char there[] = "is 0, queried objects match, forwarding unverified, left alone "
+				    "(ME 268 result 0 mask 0x8000 value 0x0100; ME 47 result 0 mask 0x1000 value 0x0100)";
 	struct slave *s = &sl[0];
 
 	for (int k = 0; k < 2; k++) {
@@ -2613,6 +2768,9 @@ int main(void)
 	test_messages();
 	test_diag();
 	test_omci_stock();
+	test_mib_replies();
+	test_audit_timeout();
+	test_poll_timing();
 	test_audit();
 	test_omci_get();
 	test_omci_pm();

@@ -641,13 +641,15 @@ struct fttr_onu {
 	uint8_t audit_c[2][5];	/* result, mask and value of both answers */
 	/* The telemetry poll in flight; it and ubus requests wait for each other */
 	uint16_t poll_tid;
+	uint16_t poll_me, poll_inst;
 	int64_t poll_ms;	/* 0 = none */
 	bool poll_due;		/* one was left out for a ubus request */
 	/* PM instances created by ubus omci_pm: bit 0 ME 341, bit 1 ME 296 */
 	uint8_t pm_have;
 	bool pm_gone;		/* provisioned again since, which removed them */
 	bool sync_have;		/* MIB data sync read since it was provisioned */
-	uint8_t sync_last;	/* that value, or the one last logged */
+	uint8_t sync_last;	/* latest valid reading for status */
+	uint8_t sync_logged;	/* first reading or the last value logged */
 	int64_t sync_log_mono;	/* a change was logged, 0 = never */
 	uint8_t alloc_ack;	/* enum fttr_alloc_ack */
 	int64_t alloc_sent_ms;

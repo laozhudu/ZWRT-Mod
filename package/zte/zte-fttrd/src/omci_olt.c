@@ -135,6 +135,7 @@ static uint16_t omci_next_tid(struct fttr_ctx *ctx)
 #define OMCI_MAX_UPLOAD		4096U
 #define OMCI_DIAG_RESENDS	1U
 #define OMCI_DIAG_MAX_MS	10000	/* a ubus request, the wait for the line included */
+#define OMCI_SYNC_MASK		0x8000U	/* ONU data: MIB data sync */
 #define OMCI_PM_MASK		0x3c00U	/* attributes 3 to 6, see omci_olt_pm_decode() */
 
 #define OMCI_BRIDGE		1U	/* ME 45 */
@@ -611,7 +612,7 @@ static bool omci_stock_step(const struct fttr_onu *onu, unsigned int step,
 	if (step == n++) {
 		r->type = OMCI_ACT_GET;
 		r->me_class = 2U;
-		r->c[0] = 0x80U;
+		put16(&r->c[0], OMCI_SYNC_MASK);
 		r->opt = true;
 		return true;
 	}
@@ -1274,12 +1275,18 @@ void omci_olt_auth_start(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	omci_prov_enter(ctx, onu, OMCI_PROV_OLTG);
 }
 
+/* A successful Get without the requested attribute is not a reading of 0. */
+static bool omci_sync_valid(const uint8_t c[32])
+{
+	return c[0] == 0U && get16(&c[1]) == OMCI_SYNC_MASK;
+}
+
 /* omci_model 'stock': the slave's MIB data sync after a pass. True: the list is
  * sent again. Without a value stock is done, too.
  */
 static bool omci_stock_sync(struct fttr_ctx *ctx, struct fttr_onu *onu, const uint8_t c[32])
 {
-	if (c[0] != 0U)
+	if (!omci_sync_valid(c))
 		return false;
 	onu->omci_sync_rd[onu->omci_second] = c[3];
 	if (onu->omci_second || c[3] == onu->omci_accepted)
@@ -1391,25 +1398,28 @@ static bool omci_audit_in_flight(const struct fttr_onu *onu)
 	return onu->audit_step && fttr_mono_ms() - onu->audit_ms < OMCI_TIMEOUT_MS;
 }
 
+static bool omci_poll_in_flight(const struct fttr_onu *onu)
+{
+	return onu->poll_ms && fttr_mono_ms() - onu->poll_ms < OMCI_TIMEOUT_MS;
+}
+
 static void omci_diag_send(struct fttr_ctx *ctx)
 {
 	struct fttr_diag *d = &ctx->diag;
 	struct fttr_onu *onu = &ctx->onus[d->onu_id];
 	const struct fttr_diag_step *s = &d->step[d->cur];
-	const int64_t now = fttr_mono_ms();
 	uint8_t c[32] = { 0 };
 
 	if (!d->sent) {
 		/* A poll left out for the last job goes first */
-		if (omci_audit_in_flight(onu) || (!d->cur && onu->poll_due) ||
-		    (onu->poll_ms && now - onu->poll_ms < OMCI_TIMEOUT_MS))
+		if (omci_audit_in_flight(onu) || (!d->cur && onu->poll_due) || omci_poll_in_flight(onu))
 			return;
 		d->tid = omci_next_tid(ctx);
 	}
 	/* Create: threshold data pointer 0, so all of it is 0 */
 	put16(&c[0], s->mask);
 	d->sent++;
-	d->sent_ms = now;
+	d->sent_ms = fttr_mono_ms();
 	/* It counts in the MIB data sync, which hides a 0 from a lost MIB */
 	onu->audit_pm |= s->type == OMCI_ACT_CREATE || s->type == OMCI_ACT_DELETE;
 	(void)omci_send_tid(ctx, onu->omci_gem, d->tid, s->type, s->me, s->inst, c);
@@ -1671,6 +1681,8 @@ static int omci_poll_send(struct fttr_ctx *ctx, struct fttr_onu *onu, uint16_t m
 			  uint16_t inst, const uint8_t c[32])
 {
 	onu->poll_tid = omci_next_tid(ctx);
+	onu->poll_me = me;
+	onu->poll_inst = inst;
 	onu->poll_ms = fttr_mono_ms();
 	onu->poll_due = false;
 	return omci_send_tid(ctx, onu->omci_gem, onu->poll_tid, OMCI_ACT_GET, me, inst, c);
@@ -1681,7 +1693,10 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	uint8_t c[32] = {0};
 	uint8_t turn;
 
-	if (onu->prov_phase != OMCI_PROV_IDLE)
+	/* While another slave ranges this runs every 150 ms. A poll already
+	 * on the wire keeps its turn and does not leave another one due.
+	 */
+	if (onu->prov_phase != OMCI_PROV_IDLE || omci_poll_in_flight(onu))
 		return -EAGAIN;
 	if (omci_diag_in_flight(ctx, onu) || omci_audit_in_flight(onu)) {
 		onu->poll_due = true;
@@ -1693,7 +1708,7 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	if (turn & 1U) {
 		if (onu->sync_unanswered < 255U)
 			onu->sync_unanswered++;
-		c[0] = 0x80U;
+		put16(&c[0], OMCI_SYNC_MASK);
 		return omci_poll_send(ctx, onu, 2U, 0U, c);
 	}
 	uint8_t even_idx = (uint8_t)(turn >> 1);
@@ -1726,18 +1741,19 @@ static void omci_sync_note(struct fttr_onu *onu, uint8_t sync)
 {
 	const int64_t now = fttr_mono_sec();
 
-	if (onu->prov_phase != OMCI_PROV_IDLE || onu->state != ONU_STATE_OMCI_SYNCED ||
-	    (onu->sync_have && onu->sync_last == sync))
+	if (onu->prov_phase != OMCI_PROV_IDLE || onu->state != ONU_STATE_OMCI_SYNCED)
 		return;
+	onu->sync_last = sync;
 	if (onu->sync_have) {
-		if (onu->sync_log_mono && now - onu->sync_log_mono < FTTR_SYNC_LOG_SEC)
+		if (onu->sync_logged == sync ||
+		    (onu->sync_log_mono && now - onu->sync_log_mono < FTTR_SYNC_LOG_SEC))
 			return;
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s MIB data sync changed from %u to %u\n",
-			onu->onu_id, onu->sn, onu->sync_last, sync);
+			onu->onu_id, onu->sn, onu->sync_logged, sync);
 		onu->sync_log_mono = now;
 	}
 	onu->sync_have = true;
-	onu->sync_last = sync;
+	onu->sync_logged = sync;
 }
 
 /*
@@ -1763,6 +1779,11 @@ static const struct {
 #define OMCI_AUDIT_SILENT	4U
 #define OMCI_AUDIT_GIVEN_UP	8U
 
+static uint16_t omci_audit_inst(const struct fttr_onu *onu, uint8_t step)
+{
+	return step == 1U ? onu->data_gem : OMCI_BP_ANI;
+}
+
 static void omci_audit_send(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t step)
 {
 	uint8_t c[32] = { 0 };
@@ -1772,8 +1793,7 @@ static void omci_audit_send(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t 
 	onu->audit_tid = omci_next_tid(ctx);
 	onu->audit_ms = fttr_mono_ms();
 	(void)omci_send_tid(ctx, onu->omci_gem, onu->audit_tid, OMCI_ACT_GET,
-			    omci_audit_obj[step - 1U].me,
-			    step == 1U ? onu->data_gem : OMCI_BP_ANI, c);
+			    omci_audit_obj[step - 1U].me, omci_audit_inst(onu, step), c);
 }
 
 /* An outcome with the answers of the first n objects behind it */
@@ -1831,8 +1851,10 @@ static void omci_audit_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	const uint8_t *a = f->content;
 	bool there = true;
 
-	if (!step || ntohs(f->tc_id_be) != onu->audit_tid || (f->msg_type & 0x1fU) != 9U ||
-	    ntohs(f->me_class_be) != omci_audit_obj[step - 1U].me)
+	/* Leave an expired step for omci_audit() to count as lost. */
+	if (!omci_audit_in_flight(onu) || ntohs(f->tc_id_be) != onu->audit_tid || (f->msg_type & 0x1fU) != 9U ||
+	    ntohs(f->me_class_be) != omci_audit_obj[step - 1U].me ||
+	    ntohs(f->me_inst_be) != omci_audit_inst(onu, step))
 		return;
 	onu->audit_step = 0U;
 	onu->audit_lost = 0U;
@@ -1882,7 +1904,7 @@ static void omci_audit_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		onu->audit_runs = 0U;
 	}
 	omci_audit_log(onu, there ? OMCI_AUDIT_THERE : OMCI_AUDIT_UNCLEAR, step,
-		       there ? "service still there, left alone" :
+		       there ? "queried objects match, forwarding unverified, left alone" :
 			       "no usable answer about its service, left alone");
 }
 
@@ -1931,10 +1953,14 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		ctx->idle_ticks = 0;
 		if (omci_diag_reply(ctx, o, &f))
 			continue;
-		if (o->poll_ms && ntohs(f.tc_id_be) == o->poll_tid)
-			o->poll_ms = 0;
 		uint16_t me_class = ntohs(f.me_class_be);
 		uint8_t action = f.msg_type & 0x1fU;
+		bool poll = ntohs(f.tc_id_be) == o->poll_tid && action == 9U &&
+			    me_class == o->poll_me && ntohs(f.me_inst_be) == o->poll_inst &&
+			    omci_poll_in_flight(o);
+
+		if (poll)
+			o->poll_ms = 0;
 
 		if (action == 9U && me_class == 257U && f.content[0] == 0 &&
 		    f.content[1] == 0x80U && f.content[2] == 0x00U) {
@@ -2010,13 +2036,18 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		}
 
 		omci_prov_reply(ctx, o, &f);
-		if (action == 9U && me_class == 2U && o->sync_unanswered) {
-			fttr_omci_answered(o, o->sync_unanswered - 1U);
-			o->sync_unanswered = 0U;
-		}
-		if (action == 9U && me_class == 2U && f.content[0] == 0) {
-			omci_sync_note(o, f.content[3]);
-			omci_audit(ctx, o, f.content[3]);
+		/* Provisioning and ubus also read ME 2. Only our current poll can
+		 * report a change in service or start an audit.
+		 */
+		if (poll && me_class == 2U) {
+			if (o->sync_unanswered) {
+				fttr_omci_answered(o, o->sync_unanswered - 1U);
+				o->sync_unanswered = 0U;
+			}
+			if (omci_sync_valid(f.content)) {
+				omci_sync_note(o, f.content[3]);
+				omci_audit(ctx, o, f.content[3]);
+			}
 		} else {
 			omci_audit_reply(ctx, o, &f);
 		}
