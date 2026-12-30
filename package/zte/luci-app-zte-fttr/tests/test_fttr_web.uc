@@ -137,6 +137,11 @@ check('sym off: reload', set_global(true, true, { gpon_sym: false }), RELOAD);
 check('sym off: stored', sym_uci(), '0');
 check('sym off: config', dash().config.gpon_sym, false);
 check('sym auto kept', sym_uci('auto') && set_global(true, true) && sym_uci(), 'auto');
+for (let invalid in [ '0', 'false', 0, 1, [] ]) {
+	check('sym needs a boolean', set_global(true, true, { gpon_sym: invalid }), '对称 GPON 开关必须为布尔值');
+	check('invalid sym: no reload', length(cmds), 0);
+	check('invalid sym: board default kept', sym_uci(), 'auto');
+}
 check('sym changed while off: stop', set_global(false, true, { gpon_sym: true }), `(/sbin/reload_config; ${EVENT})${Q} &`);
 check('sym state unknown', dash().olt.gpon_sym, null);
 set_global(true, true);

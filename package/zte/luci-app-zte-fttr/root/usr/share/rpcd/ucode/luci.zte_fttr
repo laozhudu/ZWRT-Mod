@@ -877,6 +877,8 @@ const methods = {
 			if (g_mbps == null || m_mbps == null ||
 			    (g_mbps > 0 && m_mbps > 0 && g_mbps > m_mbps))
 				return { ok: false, error: 'DBA 带宽无效（0..2488 Mbps 的整数，0 为原厂默认；两者都不为 0 时保证带宽不得大于最大带宽）' };
+			if (p.gpon_sym != null && type(p.gpon_sym) != 'bool')
+				return { ok: false, error: '对称 GPON 开关必须为布尔值' };
 			if (p.dba_mode != null && p.dba_mode != dba_mode_of(p.dba_mode))
 				return { ok: false, error: 'DBA 模式无效' };
 
@@ -890,7 +892,7 @@ const methods = {
 			const old_dba = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode'));
 			const new_dba = (p.dba_mode != null) ? p.dba_mode : old_dba;
 			const old_sym = gpon_sym_of(uci.get('zte_fttr', 'global', 'gpon_sym'));
-			const new_sym = (p.gpon_sym != null) ? !!p.gpon_sym : old_sym;
+			const new_sym = p.gpon_sym ?? old_sym;
 
 			const switched = (uci.get('zte_fttr', 'global', 'enabled') == '1') != !!p.enabled;
 
