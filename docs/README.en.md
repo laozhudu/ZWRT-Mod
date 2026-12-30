@@ -19,3 +19,4 @@ Documentation is organized into four subdirectories covering flashing instructio
 - **Opening a bug report on GitHub**: Attach `zwrt-ppu-selftest --all --json` per [`diagnostics/selftest-and-troubleshooting.en.md`](diagnostics/selftest-and-troubleshooting.en.md)
 - **Porting a new ONU/router or submitting a PR**: Read [`development/new-device-and-pr-guide.en.md`](development/new-device-and-pr-guide.en.md)
 - **Configuring a Shanghai Telecom A/B dual-plane set-top box**: see [Shanghai Telecom A+B Dual-Plane IPTV](iptv-shanghai.en.md)
+- [Wireless, roaming and PON review (Chinese)](development/review-2026-12-30/README.md) covers 236 historical entries, NNP fixes and hardware test requirements.
