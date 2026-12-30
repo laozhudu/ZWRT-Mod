@@ -18,8 +18,12 @@ mgr=/tmp/zte/luci-app-zte-pon/root/usr/sbin/zte-pon-mgr
 mkdir -p /etc/config /tmp/.uci /sys/firmware/devicetree/base/soc/nppt@19000000/pon /sys/class/net/pon
 cat > uci <<'EOF'
 #!/bin/sh
-if [ -n "${draft_uci:-}" ]; then
-	case "$*" in *"set network."*) "$UCI_BIN" -c /etc/config set network.lan.pending=1 || exit 1 ;; esac
+if [ -n "${draft_uci:-}" ] && [ ! -f /tmp/run/injected ]; then
+	case "$*" in
+		*"$draft_uci"*)
+			"$UCI_BIN" -c /etc/config set "$draft_value" || exit 1
+			touch /tmp/run/injected ;;
+	esac
 fi
 if [ -n "${fail_uci:-}" ]; then
 	case "$*" in *"$fail_uci"*) exit 1 ;; esac
@@ -45,7 +49,8 @@ logger() { echo "$*" >> /tmp/run/messages; }
 . ./manager
 
 reset_config() {
-	unset fail_uci draft_uci
+	unset fail_uci draft_uci draft_value
+	rm -f injected
 	rm -f /etc/config/zmesh /etc/config/zte-pon /tmp/.uci/pon /tmp/.uci/network /tmp/.uci/zte-pon /tmp/.uci/system
 	printf "config pon 'main'\n option device 'pon'\n option enabled '%s'\n" "${1:-1}" >/etc/config/pon
 	printf "config interface 'lan'\n option device 'br-lan'\n" >/etc/config/network
@@ -107,6 +112,28 @@ reject migrate_legacy_pon_mac pon
 check "$(mac)" "" "bad fallback copied"
 check "$(uci -q get pon.main.pon_mac)" '02:XX:BB:CC:DD:EE' "invalid fallback lost"
 clean
+
+# Only MACs prefer the split pon sections to the retired file. The
+# existing enabled/mode order still applies to both entry points.
+for first in defaults daemon; do
+	reset_config
+	printf "config pon main\n option device pon\n" >/etc/config/pon
+	printf "config pon line0\n option macaddr '%s'\n option mode gpon\n option enabled 1\n" "$norm" >>/etc/config/pon
+	printf "config pon pon\n option macaddr '%s'\n option mode xgpon\n option enabled 0\n" "$saved" >/etc/config/zte-pon
+	if [ "$first" = defaults ]; then
+		s10
+		check "$(mac)" "$norm" "S10 took retired MAC first"
+	fi
+	migrate_legacy_pon_uci
+	check "$(mac)" "$norm" "S45 took retired MAC first"
+	check "$(uci -q get pon.main.mode)" xgpon "mode priority"
+	check "$(uci -q get pon.main.enabled)" 0 "optical priority"
+	clean
+done
+reset_config
+legacy "$saved"
+printf "config pon omci\n option pon_mac '%s'\n" "$norm" >>/etc/config/pon
+check "$(zte_pon_legacy_mac)" "$saved" "main MAC priority"
 
 # The old MAC stays until S45, including retries after a failed PON commit.
 reset_config
@@ -206,12 +233,41 @@ uci set "network.@device[0].macaddr=$saved"; uci commit network
 s10
 check "$(mac)" "$saved" "custom br-lan changed"
 
-reset_config
-legacy "$norm"
-export draft_uci=1
-reject pon_prepare_config
-check "$(uci -q changes network)" "network.lan.pending='1'" "racing draft committed"
-check "$(old)" "$norm" "lost MAC on racing draft"
+# Inject a draft during a write or while reading an apparently configured
+# MAC. No branch may use that value to retire the only saved address.
+for at in 'set network.' 'show network' 'get network.pondev.macaddr' 'get network.wan.macaddr' 'delete pon.main.macaddr'; do
+	reset_config
+	legacy "$norm"
+	export draft_uci="$at" draft_value=network.lan.pending=1
+	case "$at" in
+		'show network'|'get network.pondev.macaddr')
+			device
+			draft_value="network.pondev.macaddr=$saved" ;;
+		'get network.wan.macaddr')
+			printf "config interface wan\n option proto dhcp\n option device pon\n" >>/etc/config/network
+			draft_value="network.wan.macaddr=$saved" ;;
+		'delete pon.main.macaddr') device "$saved" ;;
+	esac
+	cp /etc/config/network before
+	reject pon_prepare_config
+	[ -f injected ] || fail "missing draft at $at"
+	cmp /etc/config/network before
+	check "$(uci get "${draft_value%%=*}")" "${draft_value#*=}" "missing draft at $at"
+	check "$(old)" "$norm" "lost MAC at $at"
+done
+for at in 'get network.pondev.macaddr' 'delete pon.main.macaddr' 'commit pon'; do
+	reset_config
+	legacy "$norm"
+	device "$saved"
+	printf "config pon pon\n option mode xgpon\n" >/etc/config/zte-pon
+	cp /etc/config/zte-pon before
+	export draft_uci="$at" draft_value=zte-pon.pon.mode=epon
+	reject migrate_legacy_pon_uci
+	[ -f injected ] || fail "missing retired draft at $at"
+	cmp /etc/config/zte-pon before
+	check "$(uci get zte-pon.pon.mode)" epon "retired draft lost"
+	[ "$at" = 'commit pon' ] || check "$(old)" "$norm" "premature cleanup at $at"
+done
 
 # Manager must also distinguish no work from an actual failed migration.
 run_mgr() (
@@ -237,4 +293,19 @@ export fail_uci='commit network'
 run_mgr
 check "$(cat calls)" off "manager ignored OFF"
 clean
+
+# A newer LuCI package may precede the tools update. Without a legacy
+# field, a missing migration helper must not block normal driver startup.
+mv zte-pon-mac.sh helper
+reset_config
+:> calls
+reject run_mgr 2>err
+check "$(cat calls)" wait "r64 without legacy MAC blocked"
+legacy "$norm" pon_mac
+:> calls
+reject run_mgr 2>err
+[ ! -s calls ] || fail "migrated without helper"
+check "$(uci get pon.main.pon_mac)" "$norm" "r64 lost legacy MAC"
+grep -q 'zte-pon-tools 3.0-r65' messages || fail "missing upgrade diagnostic"
+mv helper zte-pon-mac.sh
 echo "PASS: PON MAC validation, authority, S10/S45/LuCI, retries, drafts and OFF"

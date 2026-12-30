@@ -308,9 +308,19 @@ sync_factory_defaults() {
 # Exit 0 only for a new network address (the caller reloads netifd).
 # Distinguish a no-op from a failure to persist the selected address.
 migrate_legacy_pon_mac() (
-	local pon_dev="$1" stage legacy_mac
+	local pon_dev="$1" stage legacy_mac pending
 
-	[ -r /lib/functions/zte-pon-mac.sh ] || return 2
+	# A LuCI-only update on r64 can still apply a normal network MAC.
+	if [ ! -r /lib/functions/zte-pon-mac.sh ]; then
+		[ -f /etc/config/pon ] || return 1
+		if pending="$(uci -q changes pon)" && [ -z "$pending" ] && \
+		   [ -z "$(uci -q get pon.main.macaddr || true)" ] && \
+		   [ -z "$(uci -q get pon.main.pon_mac || true)" ]; then
+			return 1
+		fi
+		logger -t zte-pon "MAC migration requires zte-pon-tools 3.0-r65 or newer"
+		return 2
+	fi
 	. /lib/functions/zte-pon-mac.sh
 	zte_pon_uci_stage pon || return 2
 	legacy_mac="$(zte_pon_legacy_mac pon.main)" || return 2
@@ -318,7 +328,7 @@ migrate_legacy_pon_mac() (
 	zte_pon_store_mac "$pon_dev" "$legacy_mac" || return 2
 	[ "$zte_pon_mac_result" != deferred ] || return 1
 	zte_pon_remove_mac || return 2
-	zte_pon_uci_commit pon || return 2
+	zte_pon_uci_commit pon zte-pon network || return 2
 	[ "$zte_pon_mac_result" = updated ]
 )
 

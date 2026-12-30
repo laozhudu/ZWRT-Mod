@@ -216,6 +216,7 @@ migrate_legacy_pon_uci() (
 				changed=1
 			fi
 		done
+		zte_pon_uci_saved pon zte-pon ${legacy_mac:+network} || return 1
 		uci -q delete "pon.$old_sec" || return 1
 		changed=1
 	done
@@ -247,9 +248,10 @@ migrate_legacy_pon_uci() (
 
 	# Remove the retired file only once all changes are durable.
 	if [ "$changed" = 1 ] || [ "$legacy" = 1 ]; then
-		zte_pon_uci_commit pon || return 1
+		zte_pon_uci_commit pon zte-pon ${legacy_mac:+network} || return 1
 	fi
 	if [ "$legacy" = 1 ]; then
+		zte_pon_uci_saved pon ${legacy_mac:+network} zte-pon || return 1
 		rm -f /etc/config/zte-pon || return 1
 	fi
 	return 0

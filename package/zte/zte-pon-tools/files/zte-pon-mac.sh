@@ -22,9 +22,11 @@ zte_pon_uci_stage() {
 	uci() { command uci -t "$stage" "$@"; }
 }
 
-# A draft can appear while reading the legacy sections.
+# Recheck the sources and then the destination just before committing.
 zte_pon_uci_commit() {
-	zte_pon_uci_saved "$1" && uci -q commit "$1"
+	local dest="$1"
+	shift
+	zte_pon_uci_saved "$@" "$dest" && uci -q commit "$dest"
 }
 
 # Match zte_parse_mac_str(): trim only the ends and require six complete
@@ -52,7 +54,8 @@ zte_pon_mac_normalize() {
 zte_pon_legacy_mac() {
 	local sec key raw
 	if [ "$#" = 0 ]; then
-		set -- pon.main zte-pon.pon pon.omci pon.oam pon.line0 pon.line0_omci pon.line0_oam
+		# As in uci_cfg.c, zte-pon fills only a missing MAC from pon.
+		set -- pon.main pon.omci pon.oam pon.line0 pon.line0_omci pon.line0_oam zte-pon.pon
 	fi
 	for sec in "$@"; do
 		[ -f "/etc/config/${sec%%.*}" ] || continue
@@ -102,9 +105,13 @@ zte_pon_store_mac() {
 	done
 	if [ -n "$target" ]; then
 		current="$(uci -q get "$target.macaddr" || true)"
-		zte_pon_mac_normalize "$current" >/dev/null && return 0
 	fi
-	zte_pon_iface_mac "$dev" $(printf '%s\n' "$network" | sed -n 's/^\(network\.[^.=]*\)=interface$/\1/p') && return 0
+	if zte_pon_mac_normalize "$current" >/dev/null || \
+	   zte_pon_iface_mac "$dev" $(printf '%s\n' "$network" | sed -n 's/^\(network\.[^.=]*\)=interface$/\1/p'); then
+		# show/get also see drafts added after our initial check.
+		zte_pon_uci_saved pon zte-pon network || return 1
+		return 0
+	fi
 	if [ -n "$current" ]; then
 		logger -t zte-pon "Keeping legacy MAC fallback for invalid network device address"
 		zte_pon_mac_result=deferred
@@ -117,7 +124,7 @@ zte_pon_store_mac() {
 		uci -q set "$target.name=$dev" || return 1
 	fi
 	uci -q set "$target.macaddr=$mac" || return 1
-	zte_pon_uci_commit network || return 1
+	zte_pon_uci_commit network pon zte-pon || return 1
 	zte_pon_mac_result=updated
 }
 
@@ -125,6 +132,7 @@ zte_pon_remove_mac() {
 	local key
 	for key in pon.main.macaddr pon.main.pon_mac; do
 		uci -q get "$key" >/dev/null || continue
+		zte_pon_uci_saved pon zte-pon network || return 1
 		uci -q delete "$key" || return 1
 	done
 	return 0
