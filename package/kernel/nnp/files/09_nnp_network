@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Load early for Ethernet-only boards. On PON boards nnp.ko also probes
+# the optical port, so wait for the overlay and 85_zte_pon_optical_gate.
+nnp_has_pon() {
+	local soc
+
+	for soc in /sys/firmware/devicetree/base/soc /proc/device-tree/soc; do
+		[ -d "$soc/ethernet@19000000/pon" ] && return 0
+		[ -d "$soc/nppt@19000000/pon" ] && return 0
+	done
+	return 1
+}
+
+nnp_preinit_network() {
+	nnp_has_pon && return 0
+	[ -d /sys/module/nnp ] && return 0
+	modprobe nnp
+	[ -d /sys/module/nnp ] || {
+		echo "nnp: early Ethernet driver unavailable" >&2
+		return 1
+	}
+}
+
+# Failsafe bypasses mount_root. Keep PON off and set up the missing LAN
+# before 10_indicate_failsafe sends its message. preinit_ip has already
+# run once, so registering that function again would be a no-op.
+nnp_failsafe_network() {
+	local dev="${pi_ifname:-}" tries=3
+
+	dev="${dev%%.*}"
+	if nnp_has_pon; then
+		if ! command -v zte_pon_module_load >/dev/null && [ -r /lib/functions/zte-pon-module.sh ]; then
+			. /lib/functions/zte-pon-module.sh
+		fi
+		if ! command -v zte_pon_module_load >/dev/null || ! zte_pon_module_load 1; then
+			echo "nnp: failsafe PON gate unavailable or failed" >&2
+		fi
+	else
+		nnp_preinit_network
+	fi
+	while [ -n "$dev" ] && [ ! -d "/sys/class/net/$dev" ] && [ "$tries" -gt 0 ]; do
+		sleep 1
+		tries=$((tries - 1))
+	done
+	# A delayed netdev may have appeared after the first IP attempt.
+	if [ -n "$dev" ] && ip -4 addr show dev "$pi_ifname" 2>/dev/null |
+		grep -Fq "inet $pi_ip/"; then
+		return 0
+	fi
+	preinit_ip
+}
+
+boot_hook_add preinit_main nnp_preinit_network
+boot_hook_add failsafe nnp_failsafe_network

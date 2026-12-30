@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-pon-tools
 PKG_VERSION:=3.0
-PKG_RELEASE:=63
+PKG_RELEASE:=64
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
@@ -45,7 +45,7 @@ define Package/zte-pon-tools/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/hotplug.d/iface \
 		$(1)/etc/hotplug.d/zte-pon $(1)/etc/init.d \
 		$(1)/etc/uci-defaults $(1)/etc/zte-pon/bob $(1)/lib/preinit \
-		$(1)/lib/upgrade/keep.d $(1)/usr/bin $(1)/usr/libexec $(1)/usr/sbin
+		$(1)/lib/functions $(1)/lib/upgrade/keep.d $(1)/usr/bin $(1)/usr/libexec $(1)/usr/sbin
 	$(INSTALL_CONF) ./files/pon.config $(1)/etc/config/pon
 	$(INSTALL_DATA) ./files/zte-pon-tools.keep $(1)/lib/upgrade/keep.d/zte-pon-tools
 	$(INSTALL_DATA) ./files/14-zte-pon-wan-guard $(1)/etc/hotplug.d/iface/14-zte-pon-wan-guard
@@ -56,6 +56,7 @@ define Package/zte-pon-tools/install
 	$(INSTALL_BIN) ./files/13-zte-pon-mode-default $(1)/etc/uci-defaults/13_zte-pon-mode-default
 	$(INSTALL_BIN) ./files/14-zte-pon-fttr-slave $(1)/etc/uci-defaults/14_zte-pon-fttr-slave
 	$(INSTALL_BIN) ./files/99-zte-onu-network $(1)/etc/uci-defaults/99-zte-onu-network
+	$(INSTALL_DATA) ./files/zte-pon-module.sh $(1)/lib/functions/zte-pon-module.sh
 	$(INSTALL_DATA) ./files/85_zte_pon_optical_gate $(1)/lib/preinit/85_zte_pon_optical_gate
 	$(INSTALL_DATA) ./files/99_09_zte_onu_diag $(1)/lib/preinit/99_09_zte_onu_diag
 	$(INSTALL_BIN) ./files/zte-onu-diag $(1)/usr/bin/zte-onu-diag

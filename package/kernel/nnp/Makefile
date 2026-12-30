@@ -9,7 +9,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=nnp
 PKG_VERSION:=3.1.0
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -19,7 +19,8 @@ define KernelPackage/nnp
   TITLE:=ZTE ZX279133/132 Unified Native NNP Driver (NAT44/NAPT66/NAT46/NAT64)
   DEPENDS:=@TARGET_zte +kmod-phylink +kmod-nf-flow +kmod-nft-offload +nnp-firmware
   FILES:=$(PKG_BUILD_DIR)/nnp.ko
-  AUTOLOAD:=$(call AutoLoad,30,nnp,1)
+  # modules-boot.d runs before the persistent PON switch can be read.
+  AUTOLOAD:=$(call AutoLoad,30,nnp)
 endef
 
 define KernelPackage/nnp/description
@@ -52,7 +53,8 @@ define Build/InstallDev
 endef
 
 define KernelPackage/nnp/install
-	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/lib/preinit
+	$(INSTALL_DATA) ./files/09_nnp_network $(1)/lib/preinit/09_nnp_network
 	$(INSTALL_BIN) ./files/nnp_direct_ft_selftest.sh $(1)/usr/sbin/nnp_direct_ft_selftest.sh
 endef
 

@@ -169,7 +169,7 @@ MODULE_PARM_DESC(disable_tx,
 static int initial_mode = -1;
 module_param(initial_mode, int, 0444);
 MODULE_PARM_DESC(initial_mode,
-		 "Initial PON mode override (-1=SoC default, 0=gpon, 1=xgpon, 2=xgspon, 3..5=epon)");
+		 "Initial PON mode (-1=SoC default, 0=EPON, 1=10G-EPON asym, 4=10G-EPON sym, 6=GPON, 7=XGPON, 8=XGS-PON)");
 
 bool nnp_pon_param_disable_tx(void)
 {

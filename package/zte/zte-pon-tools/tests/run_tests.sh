@@ -184,7 +184,9 @@ assert_eq() {
 	fi
 }
 
-# Exercise the NNP boot gate and both writers against temporary module files.
+sh "$here/test_pon_boot.sh"
+
+# Exercise both writers against temporary module files.
 # Other NNP options survive mode changes, and dual-BoB waits for calibration.
 (
 	mkdir -p "$tmp/modules.d"
@@ -192,16 +194,6 @@ assert_eq() {
 	base="nnp defer_fw=1 hw_flow_offload=0"
 	printf '%s initial_mode=6 disable_tx=0\n' "$base" > "$mod"
 	printf 'legacy\n' > "$tmp/modules.d/32-zte-npu-pon"
-	sed -e 's|/etc/modules.d/|$tmp/modules.d/|g' -e 's|/dev/kmsg|$tmp/kmsg|g' \
-		"$here/../files/85_zte_pon_optical_gate" > "$tmp/gate.sh"
-	boot_hook_add() { :; }
-	. "$tmp/gate.sh"
-	zte_pon_optical_is_on() { return 1; }
-	zte_pon_optical_preinit
-	assert_eq "$(cat "$mod")" "$base initial_mode=6 disable_tx=1" "NNP dark boot"
-	zte_pon_optical_is_on() { return 0; }
-	zte_pon_optical_preinit
-	assert_eq "$(cat "$mod")" "$base initial_mode=6 disable_tx=0" "NNP enabled boot"
 	. "$init_script"
 	configured_pon_mode() { printf 'gpon'; }
 	clamp_supported_pon_mode() { printf '%s' "$1"; }

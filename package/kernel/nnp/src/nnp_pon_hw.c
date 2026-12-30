@@ -4196,7 +4196,8 @@ static int nnp_pon_probe(struct platform_device *pdev)
 	{
 		int init_mode = nnp_pon_param_initial_mode();
 
-		if (init_mode >= 0 && nnp_pon_mode_is_valid((u8)init_mode))
+		if (init_mode >= 0 && init_mode <= U8_MAX &&
+		    nnp_pon_mode_is_valid((u8)init_mode))
 			pon->pon_mode = (u8)init_mode;
 		else
 			pon->pon_mode = priv->is_zx279132 ? NNP_PON_MODE_GPON :

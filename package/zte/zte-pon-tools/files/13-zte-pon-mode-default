@@ -36,7 +36,9 @@ has_dual_bob_optics() {
 [ -f /etc/config/pon ] || exit 0
 [ -x /sbin/uci ] || exit 0
 
-cur_mode="$(/sbin/uci -q get pon.main.mode 2>/dev/null || true)"
+# S10 precedes the S45 migration. Do not shadow an older saved mode.
+. /lib/functions/zte-pon-module.sh
+cur_mode="$(zte_pon_boot_option mode)"
 [ -n "$cur_mode" ] && exit 0
 
 if has_dual_bob_optics; then
