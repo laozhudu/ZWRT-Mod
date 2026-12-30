@@ -9,4 +9,5 @@ g100p-full         zte_g100s-17n3          ZWRT-G100P-17N3  wsl_build_g100p_full
 g100p-lite         zte_g100s-17n3          ZWRT-G100P-17N3  wsl_build_g100p_lite.sh      build_lite     collect_lite
 g100p-migrate      zte_g100s-17n3-migrate  ZWRT-G100P-17N3  wsl_build_g100p_transit.sh   build_transit  collect_transit
 f7005mv3-full      zte_f7005mv3            ZWRT-F7005MV3    wsl_build_f7005mv3_full.sh   build_full     collect_full
+f7005mv3-lite      zte_f7005mv3            ZWRT-F7005MV3    wsl_build_f7005mv3_lite.sh   build_lite     collect_lite
 f7005mv3-transit   zte_f7005mv3            ZWRT-F7005MV3    wsl_build_f7005mv3.sh        build_transit  collect_transit

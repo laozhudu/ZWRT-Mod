@@ -28,7 +28,7 @@ gh workflow run firmware-build.yml -R vhu231/ZWRT-Mod --ref next -f ref=next -f 
 | `packages` 的写法 | 选中 |
 | :--- | :--- |
 | `all` | 全部 |
-| `own` | 三个自有机型的 8 个包（同时会打包 G100P 的 zttl 套件） |
+| `own` | 三个自有机型的 9 个包（同时会打包 G100P 的 zttl 套件） |
 | `default` | 其余机型，用仓库默认配置 |
 | `g7615av5`、`g100p`、`f7005mv3` | 该机型的所有包 |
 | `g100p-lite`、`zte_f7615uv3b`、`skyworth_*` | 按包名、设备名或通配符选 |
@@ -39,7 +39,9 @@ gh workflow run firmware-build.yml -R vhu231/ZWRT-Mod --ref next -f ref=next -f 
 | :--- | :--- |
 | G7615AV5 | `g7615av5-full`、`g7615av5-lite`、`g7615av5-transit` |
 | G100P-17N3 | `g100p-full`、`g100p-lite`、`g100p-migrate`；Full 和 migrate 都成功时另有 `g100p-zttl` |
-| F7005MV3 | `f7005mv3-full`、`f7005mv3-transit` |
+| F7005MV3 | `f7005mv3-full`、`f7005mv3-lite`、`f7005mv3-transit` |
+
+F7005MV3 Lite 面向需要自行配置光桥的用户。它保留 PON 管理、硬件转发、LuCI、防火墙、SSH 和在线更新，不自动修改光口注册、VLAN 或桥接设置。只读镜像中的 `/etc/zwrt-edition` 标记让更新程序只推荐 Lite 包。过渡镜像由 Full 和 Lite 共用，不能用作日常升级包。
 
 自有机型使用机型仓库 `main` 的构建脚本和 overlay。编译旧版本源码时，当前的 overlay 不一定匹配。
 
