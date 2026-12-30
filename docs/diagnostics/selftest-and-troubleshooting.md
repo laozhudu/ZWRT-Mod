@@ -53,6 +53,8 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 | **USB 卸载 & BTTL SEC 硬件加解密** | `zx-sec-ctl` | `/sys/kernel/debug/zx279133_usb`<br>`grep zx279133 /proc/crypto` |
 | **双分区槽位查询与切换（SR1010 / SR7420）** | `zte-fwslot status` / `zte-fwslot info -j` | `/proc/mtd` |
 
+MT7916 双频共用一份 WOE 诊断数据。在 `/sys/kernel/debug/ieee80211/phy*/mt76/` 下找主 PHY 的 `zte_woe_audit`，这份输出包含两个频段。支持重排自愈的新版驱动另有 `zte_woe_reorder`，用于查看重排会话。旧版可能只有前者。第二个 PHY 没有这些文件属于正常现象。
+
 ---
 
 ## 三、LuCI / rpcd 运行态故障：`RPCError ... luci/getFeatures ... -32000: Object not found`

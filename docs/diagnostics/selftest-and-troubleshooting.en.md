@@ -53,6 +53,8 @@ zwrt-ppu-selftest --toggle-test   # Lossless runtime NPU-SQM (zfp-sqm) hook arm/
 | **USB Offload & BTTL SEC Crypto** | `zx-sec-ctl` | `/sys/kernel/debug/zx279133_usb`<br>`grep zx279133 /proc/crypto` |
 | **Dual-Slot Status & Switching (SR1010 / SR7420)** | `zte-fwslot status` / `zte-fwslot info -j` | `/proc/mtd` |
 
+On a dual-band MT7916, look for `zte_woe_audit` under the primary PHY in `/sys/kernel/debug/ieee80211/phy*/mt76/`. It covers both bands. Drivers with reorder recovery also expose a separate `zte_woe_reorder` file for session details. Older builds may only have the audit file. The second PHY does not need either file.
+
 ---
 
 ## 3. LuCI / rpcd Runtime Failure: `RPCError ... luci/getFeatures ... -32000: Object not found`
