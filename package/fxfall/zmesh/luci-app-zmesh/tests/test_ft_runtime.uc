@@ -100,6 +100,15 @@ delete a.config.isolate;
 a.config.mlo = '1';
 check('skip shared MLO primary', false, 'local_bss', '0');
 delete a.config.mlo;
+a.config.disabled = '1';
+check('skip disabled legacy primary', false, 'local_bss', '0');
+delete a.config.disabled;
+radios.radio0.interfaces = [ a ];
+check('legacy primary without another LAN AP', true, 'local_bss', '0');
+for (let section in [ 'zmesh_ap_radio1', 'zmesh_ac_0_radio0', 'zmesh_iot_radio0', 'zmesh_bss_1_radio0' ]) {
+	a.section = section;
+	check('ignore non-primary ' + section, null, 'unavailable', '0');
+}
 radios.radio0.interfaces = [ extra, a ];
 a.section = 'custom';
 check('otherwise first eligible AP', false, 'local_bss', '0');
