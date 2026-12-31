@@ -583,3 +583,18 @@
 		line-name = "ant-sw-5g";
 	};
 };
+
+/* POTS voice probe (G7615AV5): enable the two TDM/ISI controllers and put the
+ * shared PCM pins in direct-PCM mode.  SSP1 is intentionally left alone here:
+ * this board's p1-5/p1-6 (gpio1 4/5) are the Wi-Fi 1V8/3V3 supply gates. */
+&tdm0 {
+	status = "okay";
+	zte,pcm-mode-mux = <&lsp1_clk 0x24 20 2>;
+	zte,pcm-mode = <0>;
+};
+
+&tdm1 {
+	status = "okay";
+	zte,pcm-mode-mux = <&lsp1_clk 0x24 20 2>;
+	zte,pcm-mode = <0>;
+};
