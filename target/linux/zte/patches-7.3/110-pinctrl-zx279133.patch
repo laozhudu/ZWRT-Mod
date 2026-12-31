@@ -260,6 +260,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +            pins = "p0-9";
 +        };
 +    };
+
 --- a/drivers/pinctrl/Kconfig
 +++ b/drivers/pinctrl/Kconfig
 @@ -653,6 +653,17 @@
@@ -292,7 +293,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
  
 --- /dev/null
 +++ b/drivers/pinctrl/pinctrl-zx279133.c
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,668 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitops.h>
@@ -418,6 +419,9 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +static const char * const zx279133_ssp0_groups[] = {
 +	"p1-0", "p1-1", "p1-2", "p1-3", "p1-4",
 +};
++static const char * const zx279133_ssp1_groups[] = {
++	"p1-5", "p1-6", "p1-7", "p1-8", "p1-9",
++};
 +
 +/*
 + * On ZX279132, p0-9 and p0-10 drive the SoC vcc0v8_a53 Buck PWM feedback
@@ -450,6 +454,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +	ZX279133_MUX_PCIE1,
 +	ZX279133_MUX_PCIE2,
 +	ZX279133_MUX_SSP0,
++	ZX279133_MUX_SSP1,
 +};
 +
 +static const struct pinfunction zx279133_functions[] = {
@@ -477,6 +482,8 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +			    ARRAY_SIZE(zx279133_pcie2_groups)),
 +	PINCTRL_PINFUNCTION("ssp0", zx279133_ssp0_groups,
 +			    ARRAY_SIZE(zx279133_ssp0_groups)),
++	PINCTRL_PINFUNCTION("ssp1", zx279133_ssp1_groups,
++			    ARRAY_SIZE(zx279133_ssp1_groups)),
 +};
 +
 +static const struct pinfunction zx279132_functions[] = {
@@ -732,6 +739,10 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +		return zx279133_set_pin_mux(pctldev, group, 0);
 +	case ZX279133_MUX_SSP0:
 +		if (group < 15 || group > 19)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_SSP1:
++		if (group < 20 || group > 24)
 +			return -EINVAL;
 +		return zx279133_set_pin_mux(pctldev, group, 0);
 +	default:
