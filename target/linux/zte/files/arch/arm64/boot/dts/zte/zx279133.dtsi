@@ -288,6 +288,11 @@
 				function = "ssp0";
 				pins = "p1-0", "p1-1", "p1-2", "p1-3", "p1-4";
 			};
+
+			ssp1_pins: ssp1-pins {
+				function = "ssp1";
+				pins = "p1-5", "p1-6", "p1-7", "p1-8", "p1-9";
+			};
 		};
 
 		gpio0: gpio@10d10000 {
@@ -552,6 +557,20 @@
 			resets = <&lsp1_clk ZX279133_LSP1_RESET_SSP0>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&ssp0_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		ssp1: spi@14f06000 {
+			compatible = "zte,zx279133-ssp";
+			reg = <0x0 0x14f06000 0x0 0x1000>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_SSP1_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_SSP1_WCLK>;
+			clock-names = "pclk", "wclk";
+			resets = <&lsp1_clk ZX279133_LSP1_RESET_SSP1>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&ssp1_pins>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
